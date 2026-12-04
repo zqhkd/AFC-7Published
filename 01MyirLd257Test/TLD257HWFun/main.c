@@ -10,10 +10,16 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 // 引入底层测试模块的头文件
 #include "TLD257HwFun.h"
- 
+
 int main() {
     // 关闭 stdout 的所有内部缓冲, 确保调试过程中正常显示！ _IONBF 意思是 No Buffering (无缓冲)
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -31,6 +37,8 @@ int main() {
         printf("  [5] 运行 模块 5：ENET1 TSN 硬件时间戳 测试\n");
         printf("  [6] 运行 模块 6：高精度1ms实时任务调度线程 测试\n");
         printf("  [7] 运行 模块 7：TSN高实时双核顶层框架程序 测试\n");
+        printf("  [8] 运行 模块 8：A35和M33共享存储区读写 测试\n");
+        printf("  [9] 运行 模块 9：A35和M33共享存储区访问约束条件 测试\n");
         printf("  [0] 退出测试程序\n");
         printf("======================================\n");
         printf("请输入测试项编号: ");
@@ -38,12 +46,12 @@ int main() {
         fflush(stdout);
 
         //  读取用户键盘输入
-        // if (scanf("%d", &choice) != 1) {
-        //     // 如果用户乱敲字母，清除缓存防止死循环
-        //     while(getchar() != '\n'); 
-        //     continue;
-        // }
-        choice = 4;
+        if (scanf("%d", &choice) != 1) {
+            // 如果用户乱敲字母，清除缓存防止死循环
+            while(getchar() != '\n'); 
+            continue;
+        }
+        // choice = 8;
         // 路由分发
         switch (choice) {
             case 1: 
@@ -60,6 +68,10 @@ int main() {
                 TLD257RtTask();      break; // 路由到网口1的任务线程实时调度测试
             case 7: 
                 TLD257TsnCoreFrame(); break; // 路由到网口1的ENET1 TSN高实时双核架构顶层框架程序
+            case 8: 
+                A35LinuxShareMemTest();     break; // 路由到A35和M33共享内存读取测试程序
+            // case 9: 
+            //     A35LinuxShareConstraintVerify();     break; // 路由到A35导致SIGBUS死机的设计约束条件测试
             case 0:
                 printf("\n[退出] 感谢使用 TLD257 测试控制台！\n");
                 return 0;

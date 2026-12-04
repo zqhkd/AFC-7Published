@@ -26,7 +26,7 @@
         {
             "label": "0.3 Auto Launch OpenOCD Gateway",
             "type": "shell",
-            "command": "pkill -f openocd || true; ./.vscode/.afc7_openocd.sh -f interface/stlink-dap.cfg -f target/stm32mp25x.cfg -f .vscode/m33_debug.cfg",
+            "command": "pkill -f openocd || true; ./.vscode/afc7OpenOcd.sh -f interface/stlink-dap.cfg -f target/stm32mp25x.cfg -f .vscode/m33_debug.cfg",
             "isBackground": true,
             "problemMatcher": {
                 "pattern": [{ "regexp": ".*", "file": 1, "location": 2, "message": 3 }],
@@ -40,44 +40,47 @@
             "presentation": { "reveal": "always", "panel": "shared" }
         },
         {
-            "label": "1. Build M33 Firmware (Release)",
+            "label": "0.4 Download & Awaken M33 (仅下载运行)",
             "type": "shell",
-            // 🚨 显式指定 -DCMAKE_BUILD_TYPE=Release 以禁用 bkpt 宏，用于连续运行
-            "command": "mkdir -p CM33/build && cd CM33/build && cmake -DCMAKE_TOOLCHAIN_FILE=../../gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release .. && make -j4",
+            "command": "scp ${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:/lib/firmware/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true; echo ${workspaceFolderBasename}.elf > /sys/class/remoteproc/remoteproc0/firmware; echo start > /sys/class/remoteproc/remoteproc0/state; sleep 2' && echo \"✅ 固件已下载并唤醒成功！\"",
+            "problemMatcher": [],
+            "presentation": { "reveal": "always" }
+        },
+        {
+            "label": "1. Build & Deploy M33 (Release)",
+            "detail": "✅ Release 版 + 自动部署 + remoteproc 唤醒，重启安全（连续运行推荐）",
+            "type": "shell",
+            // 🚨 显式指定 -DCMAKE_BUILD_TYPE=Release 以禁用 bkpt 宏，用于连续运行。
+            //    【自动部署】编译成功后立即 scp 到 /lib/firmware 并重启 remoteproc，
+            //    确保板上加载的永远是刚构建的最新 elf，杜绝「本机新、板上旧」的
+            //    跨核 SHM 布局错位（分区1 32B→40B 差 8 字节会致 ARB_ACC_Z 读不到而消失）。
+            "command": "mkdir -p CM33/build && cd CM33/build && cmake -DCMAKE_TOOLCHAIN_FILE=../../gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release .. && make -j4 && scp ${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:/lib/firmware/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true; echo ${workspaceFolderBasename}.elf > /sys/class/remoteproc/remoteproc0/firmware; echo start > /sys/class/remoteproc/remoteproc0/state; sleep 2' && echo \"✅ 固件已构建、部署并唤醒成功！\"",
             "group": "build",
             "problemMatcher": ["$gcc"],
             "presentation": { "reveal": "always" }
         },
         {
-            "label": "2. Awaken M33 Hardware (Linux-as-BIOS)",
+            "label": "3. Release-Dbg (构建+部署+读obsT)",
+            "detail": "✅ 一键 Release-Dbg：-Os -g3 构建 → scp 部署 + remoteproc 唤醒 → 连接 GDB halt 打印 obsT/obsT88/obsT02/s_health",
             "type": "shell",
-            "command": "scp ${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:/lib/firmware/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true; echo ${workspaceFolderBasename}.elf > /sys/class/remoteproc/remoteproc0/firmware; echo start > /sys/class/remoteproc/remoteproc0/state; sleep 2' && echo \"✅ 下载并唤醒成功！\"",
+            "command": "mkdir -p CM33/build && cd CM33/build && cmake -DCMAKE_TOOLCHAIN_FILE=../../gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=ReleaseDbg .. && make -j4 && scp ${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:/lib/firmware/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true; echo ${workspaceFolderBasename}.elf > /sys/class/remoteproc/remoteproc0/firmware; echo start > /sys/class/remoteproc/remoteproc0/state; sleep 2'; pkill -x openocd || true; ${workspaceFolder}/.vscode/afc7OpenOcd.sh -f interface/stlink-dap.cfg -f target/stm32mp25x.cfg -f ${workspaceFolder}/.vscode/m33_debug.cfg > /tmp/afc7_openocd.log 2>&1 & sleep 5; ${env:AFC7_GDB} -batch -ex 'set pagination off' -ex 'target remote :50000' -ex 'monitor halt' -ex 'p obsT' -ex 'p obsT88' -ex 'p obsT02' -ex 'p s_health' -ex 'detach' -ex 'quit' ${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf; pkill -x openocd || true",
+            "dependsOn": [ "0.2 Windows USBIPD Auto Attach" ],
+            "dependsOrder": "sequence",
             "group": "build",
             "problemMatcher": [],
-            "presentation": { "reveal": "always" }  // 改成 always 让终端自动弹出
+            "presentation": { "reveal": "always", "panel": "shared", "clear": true }
         },
         {
-            "label": "3. Auto-Prepare for Debug",
+            "label": "2. Auto-Prepare for Debug",
+            "detail": "⚠️ 部署的是 Debug 版（含 bkpt 宏），下次重启自启动会停在 bkpt 断点/HardFault；调试后请跑「1. Build & Deploy M33 (Release)」换回 Release 版",
             "dependsOn": [
                 "0.1 Build M33 Debug Firmware", // 🚨 调试流程依赖任务 0 (Debug)
                 "0.2 Windows USBIPD Auto Attach",
                 // "0.3 Auto Launch OpenOCD Gateway", // ◄── 🚨 妙手回春插在此处，死死卡住后面的任务 2！
-                "2. Awaken M33 Hardware (Linux-as-BIOS)"
+                "0.4 Download & Awaken M33 (仅下载运行)"
             ],
             "dependsOrder": "sequence",
             "group": "build"
-        },
-        {
-            "label": "4. 反向同步代码 WSL → Win11",
-            "type": "shell",
-            "command": "${env:AFC7_SYSTEM_ROOT}/CubeMxPostProcess/syncWsl2WinAFC7.sh \"${workspaceFolderBasename}\"",
-            "problemMatcher": [],
-            "group": "build",
-            "presentation": {
-                "reveal": "always",
-                "panel": "shared",
-                "clear": true
-            }
-        }        
+        }
     ]
 }

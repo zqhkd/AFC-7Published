@@ -134,8 +134,6 @@ void MX_ADC2_Init(void)
 
 }
 
-static uint32_t HAL_RCC_ADC12_CLK_ENABLED=0;
-
 void HAL_ADC_MspInit(ADC_HandleTypeDef* adcHandle)
 {
 

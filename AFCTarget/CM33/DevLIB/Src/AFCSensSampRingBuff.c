@@ -1,325 +1,253 @@
-/******************** (C) COPYRIGHT 2019 ACG Tech Co.*************************
- * 作    者： 曾庆华
- * 文 件 名： AFCSensSampRingBuff.c
- * 描    述： AFC-7 多速率传感器采样与本地循环缓冲区管理总线源文件实现
- * 版    本： V7.01.260606
- * 官    网： www.acecreator.com
- * 淘    宝： acecreator.taobao.com
- * 公 众 号： 无人飞行控制
-*****************************************************************************/
+/******************** (C) COPYRIGHT 2026 ACG Tech Co.*************************
+ * 作    者 ： 曾庆华
+ * 文 件 名 ：AFCSensSampRingBuff.c
+ * 描    述 ：AFC-7 多速率传感器采样与 SHM 上行总线源文件
+ *           统一走 Common/ 权威契约 + gp_AFC7ShmMap 唯一锚点 + 无锁 API。
+ * 版    本 ：V7.02.260903
+ *
+ * 【重构要点】:
+ *   1. 废除 0x0A080000 / 0x38002000 硬地址，全部经 gp_AFC7ShmMap 寻址；
+ *   2. 废除 TA35ToM33CtrlCmd / TA35ToM33PerceptionData 遗留结构体；
+ *   3. 上行一律 SHMWriteData，下行一律 SHMReadData，杜绝 memcpy 直写 SHM。
+ *****************************************************************************/
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
 
+#include "stm32mp2xx.h"
 #include "AFCSensSampRingBuff.h"
-#include <string.h>
-#include <stdio.h>
+#include "AFCSHMComm.h"      // gp_AFC7ShmMap / SHMWriteData / SHMReadData
+#include "M33RingBuff.h"        // 本地环形缓冲 (仅 M33 私有 SRAM)
+#include "AFCTestTimePerformance.h"      // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
+#include "AFCGlobalVar.h"
+#include "AFCGpsCom.h"      // g_bUsedOfGps (GPS 驱动可用标志，供 ReadAndPush 门控)
 
-/* ================= 1. 外部大时基定义 ================= */
-uint32_t g_iMinSamplePeriod       =  1000;  
-uint32_t g_iSimulinkAlgorithmStep =  2000;  
+extern uint64_t GetM33StampTimeUs(void);   // 定义于 AFCTask.c (DWT 硬时标)
 
-/* ================= 2. 全量 static 强行局部化隐蔽 ================= */
-static uint32_t s_iFactorICM42688  = 1;           
-static uint32_t s_iFactorICM20602  = 1;           
-static uint32_t s_iFactorDPS310    = 10;          
-static uint32_t s_iFactorIST8310   = 20;          
-static uint32_t s_iFactorGPS       = 100;         
-static uint32_t s_iFactorAirspeed  = 50;          
-static uint32_t s_iFactorRcSbus    = 20;          
+/* ---- 采样基准周期：1ms 硬实时卡点 (us) ---- */
+uint32_t g_iMinSamplePeriod = 1000U;
 
-typedef enum {
-    LOCAL_IMU_ICM42688 = 0, LOCAL_IMU_ICM20602, LOCAL_BARO_DPS310, LOCAL_MAG_IST8310, LOCAL_GPS, LOCAL_AIRSPEED, LOCAL_RC_SBUS, LOCAL_SENSOR_COUNT       
-} ELocalSensorID;
+volatile ESystemRunMode g_eCurrentRunMode = RUN_MODE_FLIGHT;
 
-typedef struct {
-    uint16_t    u16SensorId; const char* szName; size_t uDataSize; uint32_t* pPeriodFactor; void* pLatestShmAddr; RingBuffer* pLocalRingBuffer; size_t uCalculatedRbSize;  
-} TLocalSensorConfig;
-
-#define SHM_PHYSICAL_BASE_ADDR   (0x38000000) 
-#define M33_LOCAL_POOL_SIZE     (16 * 1024)   
-static uint8_t g_pM33LocalBufferPool[M33_LOCAL_POOL_SIZE] __attribute__((aligned(4)));
-
-static TLocalSensorConfig s_astDynamicSensorTable[LOCAL_SENSOR_COUNT] = {
-    {LOCAL_IMU_ICM42688, "ICM42688", 28,  &s_iFactorICM42688,  NULL, NULL, 0}, 
-    {LOCAL_IMU_ICM20602, "ICM20602", 28,  &s_iFactorICM20602,  NULL, NULL, 0}, 
-    {LOCAL_BARO_DPS310,  "DPS310",   20,  &s_iFactorDPS310,    NULL, NULL, 0}, 
-    {LOCAL_MAG_IST8310,  "IST8310",  24,  &s_iFactorIST8310,   NULL, NULL, 0}, 
-    {LOCAL_GPS,          "GPS",      52,  &s_iFactorGPS,       NULL, NULL, 0}, 
-    {LOCAL_AIRSPEED,     "AIRSPEED", 20,  &s_iFactorAirspeed,  NULL, NULL, 0}, 
-    {LOCAL_RC_SBUS,      "RC_SBUS",  44,  &s_iFactorRcSbus,    NULL, NULL, 0}  
+/* ---- 各传感器相对基准周期的整数倍率因子 ---- */
+static const uint16_t s_auPeriodFactor[SENSOR_TYPE_COUNT] = {
+    [SENSOR_IMU_ICM42688] = 1,
+    [SENSOR_IMU_ICM20602] = 1,
+    [SENSOR_BARO_DPS310]  = 10,
+    [SENSOR_MAG_IST8310]  = 20,
+    [SENSOR_GPS]          = 100,
+    [SENSOR_AIRSPEED]     = 50,
+    [SENSOR_RC_SBUS]      = 20,
 };
 
-/* 引入外部物理硬件底层非阻塞抓取接口 (老飞控移植函数接口桩) */
-extern bool Driver_ICM42688_CheckAndRead(uint8_t* pBuf);
-extern bool Driver_ICM20602_CheckAndRead(uint8_t* pBuf);
-extern bool Driver_DPS310_CheckAndRead(uint8_t* pBuf);
-extern bool Driver_IST8310_CheckAndRead(uint8_t* pBuf);
+/* ---- 传感器通道配置 ---- */
+typedef struct {
+    ESensorID      eSensorId;
+    const char*    szName;
+    size_t         uDataSize;          /* = sizeof(TImuData) 等，与 Common 契约一致 */
+    volatile void* pShmPayloadAddr;    /* 编译期绑定到 gp_AFC7ShmMap 对应分区 payload */
+    M33RingBuff_t     sLocalRing;         /* M33 私有本地环形缓冲 (仅 SRAM，绝不碰 SHM) */
+} TSensorChan;
 
-// 老飞控由中断维护的三个异步全局设备变量
-extern TGpsData       g_stGpsGlobal;       
-extern TAirspeedData  g_stAirspeedGlobal;  
-extern TRcData        g_stRcSbusGlobal;    
+static TSensorChan s_astSensorChan[SENSOR_TYPE_COUNT];
 
-volatile TA35ToM33CtrlCmd* gp_ShmCtrlCmd   = (volatile TA35ToM33CtrlCmd*)0x38002000;
-volatile TA35ToM33PerceptionData* gp_ShmPerception = (volatile TA35ToM33PerceptionData*)0x38002100;
+/* ---- 每通道本地对象环形缓冲的静态存储池 ----
+ * 容量 32 (2 的幂次方)，槽宽须覆盖最大对象 TGpsData (现 88B，8 字节对齐)。 */
+#define SENSOR_RING_CAPACITY   32U
+#define SENSOR_RING_SLOT_BYTES 88U
+AFC_STATIC_ASSERT(sizeof(TGpsData) <= SENSOR_RING_SLOT_BYTES, "TGpsData exceeds local ring slot width");
+static uint8_t s_astSensorStorage[SENSOR_TYPE_COUNT][SENSOR_RING_CAPACITY * SENSOR_RING_SLOT_BYTES];
 
-/* 内部小写驼峰私有配置指针函数 */
-static inline TLocalSensorConfig* getSensorConfig(uint16_t u16Id) {
-    if (u16Id >= LOCAL_SENSOR_COUNT) return NULL;
-    return &s_astDynamicSensorTable[u16Id];
+/* ---- 分区3 各传感器子通道 payload 地址 (经 gp_AFC7ShmMap 强类型寻址) ----
+ * payload 紧邻各子通道 TEnvelopeHeader 之后，SHMWriteData 会自动定位其帧头。 */
+#define SHM_IMU_PAYLOAD       ((volatile void*)&gp_AFC7ShmMap->sensPart.sICM42688.data)
+#define SHM_IMU2_PAYLOAD      ((volatile void*)&gp_AFC7ShmMap->sensPart.sICM20602.data)
+#define SHM_BARO_PAYLOAD      ((volatile void*)&gp_AFC7ShmMap->sensPart.sDPS310.data)
+#define SHM_MAG_PAYLOAD       ((volatile void*)&gp_AFC7ShmMap->sensPart.sIST8310.data)
+#define SHM_GPS_PAYLOAD       ((volatile void*)&gp_AFC7ShmMap->sensPart.sGps.data)
+#define SHM_AIRSPEED_PAYLOAD  ((volatile void*)&gp_AFC7ShmMap->sensPart.sMS5525.data)
+#define SHM_RC_PAYLOAD        ((volatile void*)&gp_AFC7ShmMap->rcPart.data)
+
+/* ---- 由中断异步维护的全局设备变量 ---- */
+static TGpsData       s_stGpsGlobal;      /* 由 GPS UART 解析中断维护 */
+static TRcData        s_stRcSbusGlobal;   /* 由 SBUS 解析中断维护 */
+
+/* ==========================================================================
+ * 统一上行封装：无锁写 SHM 单帧快照 + 本地环形缓冲入队
+ *   帧布局与 Common 契约同构，u64TimeSampleUs 恒居结构体首位。
+ * ========================================================================== */
+static void SensorPushFrame(ESensorID eId, const void* pFrame, uint64_t u64QueryUs)
+{
+    TSensorChan* pChan = &s_astSensorChan[eId];
+
+    SHMWriteData(pChan->pShmPayloadAddr, pFrame, pChan->uDataSize, u64QueryUs);
+    M33RingBuff_Push(&pChan->sLocalRing, pFrame);
 }
 
-void InitAFCSensorRingBuff(ESystemRunMode eMode) {
-    g_eCurrentRunMode = eMode;
-    uintptr_t currentShmOffset = SHM_PHYSICAL_BASE_ADDR;
-    uint32_t  currentLocalOffset = 0;
-
-    for (int i = 0; i < LOCAL_SENSOR_COUNT; i++) {
-        TLocalSensorConfig* pCfg = &s_astDynamicSensorTable[i];
-        size_t alignedShmSize = (pCfg->uDataSize + 3) & ~3;
-        pCfg->pLatestShmAddr = (void*)currentShmOffset;
-        currentShmOffset += alignedShmSize; 
-        
-        uint32_t sensorPeriodUs = g_iMinSamplePeriod * (*pCfg->pPeriodFactor);
-        uint32_t requiredFrames = g_iSimulinkAlgorithmStep / sensorPeriodUs;
-        if (sensorPeriodUs > g_iSimulinkAlgorithmStep || requiredFrames < 2) { requiredFrames = 2; }
-        
-        uint32_t queueDepth = requiredFrames * 2; size_t rawDataSpace = queueDepth * pCfg->uDataSize;
-        if ((currentLocalOffset + sizeof(RingBuffer) + rawDataSpace) > M33_LOCAL_POOL_SIZE) { while(1); }
-        
-        pCfg->pLocalRingBuffer = (RingBuffer*)&g_pM33LocalBufferPool[currentLocalOffset];
-        currentLocalOffset += sizeof(RingBuffer); currentLocalOffset += rawDataSpace;
-        RingBuffer_Init(pCfg->pLocalRingBuffer);
+/* 本地环形缓冲单帧入队（供外部驱动如 ICM42688.c 在 SHM 上行后回灌），
+ * 仅写 M33 私有本地环形缓冲，不碰 SHM。 */
+void AFCSensorRingBuff_EnqueueFrame(ESensorID eId, const void* pFrame)
+{
+#ifdef ARBITRATE_ETC_TEST_TIME_STUB
+    PERF_START();
+#endif
+    if (eId >= SENSOR_TYPE_COUNT || pFrame == NULL) {
+#ifdef ARBITRATE_ETC_TEST_TIME_STUB
+        PERF_END(PERF_IDX_RINGBUFF_ENQUEUEFRAME);
+#endif
+        return;
     }
-    if (eMode == RUN_MODE_FLIGHT) { memset((void*)SHM_PHYSICAL_BASE_ADDR, 0, (currentShmOffset - SHM_PHYSICAL_BASE_ADDR)); }
+    TSensorChan* pChan = &s_astSensorChan[eId];
+    M33RingBuff_Push(&pChan->sLocalRing, pFrame);
+#ifdef ARBITRATE_ETC_TEST_TIME_STUB
+    PERF_END(PERF_IDX_RINGBUFF_ENQUEUEFRAME);
+#endif
+}
+
+void InitAFCSensorRingBuff(ESystemRunMode eMode)
+{
+    g_eCurrentRunMode = eMode;
+
+    static const char* const szNames[SENSOR_TYPE_COUNT] = {
+        "ICM42688", "ICM20602", "DPS310", "IST8310", "GPS", "MS5525", "RC_SBUS"
+    };
+    static const size_t auDataSize[SENSOR_TYPE_COUNT] = {
+        sizeof(TImuData), sizeof(TImuData), sizeof(TBaroData),
+        sizeof(TMagData), sizeof(TGpsData), sizeof(TAirspeedData), sizeof(TRcData)
+    };
+
+    /* SHM payload 地址须运行时绑定 (gp_AFC7ShmMap 为链接期常量，非编译期常量) */
+    volatile void* apPayload[SENSOR_TYPE_COUNT];
+    apPayload[SENSOR_IMU_ICM42688] = SHM_IMU_PAYLOAD;
+    apPayload[SENSOR_IMU_ICM20602] = SHM_IMU2_PAYLOAD;
+    apPayload[SENSOR_BARO_DPS310]  = SHM_BARO_PAYLOAD;
+    apPayload[SENSOR_MAG_IST8310]  = SHM_MAG_PAYLOAD;
+    apPayload[SENSOR_GPS]          = SHM_GPS_PAYLOAD;
+    apPayload[SENSOR_AIRSPEED]     = SHM_AIRSPEED_PAYLOAD;
+    apPayload[SENSOR_RC_SBUS]      = SHM_RC_PAYLOAD;
+
+    for (int i = 0; i < SENSOR_TYPE_COUNT; i++) {
+        s_astSensorChan[i].eSensorId       = (ESensorID)i;
+        s_astSensorChan[i].szName          = szNames[i];
+        s_astSensorChan[i].uDataSize       = auDataSize[i];
+        s_astSensorChan[i].pShmPayloadAddr = apPayload[i];
+        M33RingBuff_Init(&s_astSensorChan[i].sLocalRing,
+                         s_astSensorStorage[i],
+                         (uint32_t)auDataSize[i],
+                         SENSOR_RING_CAPACITY);
+    }
 }
 
 /* ==========================================================================
- * 3. 🚨 曾博士定型：各组件专属外部 API 级底层设备驱动 ReadAndPush 函数群实现
+ * 各传感器 ReadAndPush：周期判定 + 采集 + 盖时标 + 上行
+ *   (IMU/磁力计已迁移为独立驱动，此处仅保留 GPS 与 SBUS 慢速通道)
  * ========================================================================== */
+void FemtMesGPS_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
+{
+    if (!g_bUsedOfGps) return;   /* GPS 未使能 (initGps 未调用)：不上行零帧 */
 
-void ICM42688_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_IMU_ICM42688);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[32];
-    
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        if (Driver_ICM42688_CheckAndRead(buf)) {
-            *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-            memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize); // 实飞：推入共享区供地面监测
-            RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-        }
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize); // 仿真：直接从共享区拉数据
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
+    if ((u32CurrentTick % s_auPeriodFactor[SENSOR_GPS]) != 0) return;
 
-void ICM20602_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_IMU_ICM20602);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[32];
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        if (Driver_ICM20602_CheckAndRead(buf)) {
-            *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-            memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize);
-            RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-        }
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize);
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
-
-void DPS310_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_BARO_DPS310);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[32];
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        if (Driver_DPS310_CheckAndRead(buf)) {
-            *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-            memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize);
-            RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-        }
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize);
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
-
-void IST8310_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_MAG_IST8310);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[32];
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        if (Driver_IST8310_CheckAndRead(buf)) {
-            *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-            memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize);
-            RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-        }
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize);
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
-
-void FemtMesGPS_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_GPS);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[64];
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        __disable_irq(); memcpy(buf, (uint8_t*)&g_stGpsGlobal, pCfg->uDataSize); __enable_irq(); // 快照劫持
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize); // 实飞：上抛共享区供地面监测
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize);
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
-
-void MS5525_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_AIRSPEED);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[32];
-    if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-        __disable_irq(); memcpy(buf, (uint8_t*)&g_stAirspeedGlobal, pCfg->uDataSize); __enable_irq();
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize);
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    } else {
-        memcpy(buf, pCfg->pLatestShmAddr, pCfg->uDataSize);
-        *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-        RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-    }
-}
-
-void SBusRC_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs) {
-    TLocalSensorConfig* pCfg = getSensorConfig(LOCAL_RC_SBUS);
-    if ((u32CurrentTick % (*pCfg->pPeriodFactor)) != 0) return;
-    uint8_t buf[64];
-    // 🚨 遵照铁律：遥控器硬核物理一视同仁，全生命周期无条件走真机 DMA 中断全局变量提取
-    __disable_irq(); memcpy(buf, (uint8_t*)&g_stRcSbusGlobal, pCfg->uDataSize); __enable_irq();
-    *(uint64_t*)(buf + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-    memcpy(pCfg->pLatestShmAddr, buf, pCfg->uDataSize); // 刚性写入共享区，保障地面站实时监测
-    RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)buf, pCfg->uDataSize);
-}
-
-bool GetSensorIdData(uint16_t eSensorId, uint64_t u64TargetTimeUs, uint8_t* pOutData) {
-    if (eSensorId >= LOCAL_SENSOR_COUNT || !pOutData) return false;
-    TLocalSensorConfig* pCfg = &s_astDynamicSensorTable[eSensorId];
-    uint8_t tempFrame[64]; bool matchFound = false;
-    
-    __disable_irq(); 
-    while (RingBuffer_IsFrameAvailable(pCfg->pLocalRingBuffer, pCfg->uDataSize)) {
-        RingBuffer_Peek(pCfg->pLocalRingBuffer, (char*)tempFrame, pCfg->uDataSize);
-        uint64_t frameTime = *(uint64_t*)(tempFrame + pCfg->uDataSize - sizeof(uint64_t));
-        if (frameTime >= u64TargetTimeUs) { memcpy(pOutData, tempFrame, pCfg->uDataSize); matchFound = true; break; }
-        RingBuffer_Read(pCfg->pLocalRingBuffer, (char*)tempFrame, pCfg->uDataSize);
-    }
-    __enable_irq(); return matchFound;
-}
-
-void GetCrossCoreCmdAndPerception(TA35ToM33CtrlCmd* pOutCmd, TA35ToM33PerceptionData* pOutPercept) {
-    if (!gp_ShmCtrlCmd || !gp_ShmPerception) return;
+    TGpsData gps;
     __disable_irq();
-    if (pOutCmd)     memcpy((uint8_t*)pOutCmd, (const uint8_t*)gp_ShmCtrlCmd, sizeof(TA35ToM33CtrlCmd));
-    if (pOutPercept) memcpy((uint8_t*)pOutPercept, (const uint8_t*)gp_ShmPerception, sizeof(TA35ToM33PerceptionData));
+    gps = s_stGpsGlobal;      /* 结构体整体赋值：中断安全快照 */
     __enable_irq();
+
+    /* u64TimeSampleUs 已由 GPS 解析路径经 EvaluateGpsTimeValidity 完成 PPS 时标对齐，此处不再覆盖 */
+    SensorPushFrame(SENSOR_GPS, &gps, u64QueryUs);
 }
 
+void SBusRC_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
+{
+    if ((u32CurrentTick % s_auPeriodFactor[SENSOR_RC_SBUS]) != 0) return;
 
+    TRcData rc;
+    __disable_irq();
+    rc = s_stRcSbusGlobal;
+    __enable_irq();
 
-
-
-
-
-void AFCTaskOfSampleSensors(uint32_t u32CurrentTick) {
-    uint64_t u64QueryUs = Get_fcsM33Time_Us();
-    uint8_t stLocalFrameBuffer[sizeof(TGpsData) > 256 ? sizeof(TGpsData) : 256]; 
-
-    for (int i = 0; i < SENSOR_TYPE_COUNT; i++) {
-        TAutoSensorConfig* pCfg = (TAutoSensorConfig*)&g_astDynamicSensorTable[i];
-        
-        if ((u32CurrentTick % (*pCfg->pPeriodFactor)) == 0) {
-            
-            // RC 遥控器全模态纯物理硬核透传，不离线
-            if (pCfg->eSensorId == SENSOR_RC_SBUS) {
-                __disable_irq();
-                memcpy(stLocalFrameBuffer, (uint8_t*)&g_stRcSbusGlobal, pCfg->uDataSize);
-                __enable_irq();
-                
-                *(uint64_t*)(stLocalFrameBuffer + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-                memcpy(pCfg->pLatestShmAddr, stLocalFrameBuffer, pCfg->uDataSize);
-                RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)stLocalFrameBuffer, pCfg->uDataSize);
-                continue; 
-            }
-            
-            if (g_eCurrentRunMode == RUN_MODE_FLIGHT) {
-                bool bDataReady = false;
-                switch (pCfg->eSensorId) {
-                    case SENSOR_IMU_ICM42688: bDataReady = Driver_ICM42688_CheckAndRead(stLocalFrameBuffer); break;
-                    case SENSOR_IMU_ICM20602: bDataReady = Driver_ICM20602_CheckAndRead(stLocalFrameBuffer); break;
-                    case SENSOR_BARO_DPS310:  bDataReady = Driver_DPS310_CheckAndRead(stLocalFrameBuffer);  break;
-                    case SENSOR_MAG_IST8310:  bDataReady = Driver_IST8310_CheckAndRead(stLocalFrameBuffer);  break;
-                    case SENSOR_GPS:
-                        __disable_irq(); memcpy(stLocalFrameBuffer, (uint8_t*)&g_stGpsGlobal, pCfg->uDataSize); __enable_irq();
-                        bDataReady = true; break;
-                    case SENSOR_AIRSPEED:
-                        __disable_irq(); memcpy(stLocalFrameBuffer, (uint8_t*)&g_stAirspeedGlobal, pCfg->uDataSize); __enable_irq();
-                        bDataReady = true; break;
-                    default: break;
-                }
-                
-                if (bDataReady) {
-                    *(uint64_t*)(stLocalFrameBuffer + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-                    memcpy(pCfg->pLatestShmAddr, stLocalFrameBuffer, pCfg->uDataSize);
-                    RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)stLocalFrameBuffer, pCfg->uDataSize);
-                }
-            } 
-            else {
-                /* 半实物仿真模态：硬件闭锁，无感从共享区搬运模拟单帧 */
-                memcpy(stLocalFrameBuffer, pCfg->pLatestShmAddr, pCfg->uDataSize);
-                *(uint64_t*)(stLocalFrameBuffer + pCfg->uDataSize - sizeof(uint64_t)) = u64QueryUs;
-                RingBuffer_Write(pCfg->pLocalRingBuffer, (const char*)stLocalFrameBuffer, pCfg->uDataSize);
-            }
-        }
-    }
+    rc.u64TimeSampleUs = u64QueryUs;
+    SensorPushFrame(SENSOR_RC_SBUS, &rc, u64QueryUs);
 }
 
-bool GetSensorIdData(ESensorID eId, uint64_t u64TargetTimeUs, uint8_t* pOutData) {
-    TAutoSensorConfig* pCfg = sensor_GetConfig(eId);
-    if (!pCfg || !pOutData) return false;
-    
-    uint8_t tempFrame[sizeof(TGpsData) > 256 ? sizeof(TGpsData) : 256]; 
+/* ==========================================================================
+ * 算法层异步时标对齐提取：从本地环形缓冲回溯取最贴合目标时刻的一帧
+ *   帧布局与 Common 契约同构，u64TimeSampleUs 恒居帧首。
+ * ========================================================================== */
+bool GetSensorIdData(ESensorID eId, uint64_t u64TargetTimeUs, uint8_t* pOutData)
+{
+    if (eId >= SENSOR_TYPE_COUNT || pOutData == NULL) return false;
+
+    TSensorChan* pChan = &s_astSensorChan[eId];
+    __attribute__((aligned(8))) uint8_t tempFrame[SENSOR_RING_SLOT_BYTES];
     bool matchFound = false;
-    
-    __disable_irq(); 
-    while (RingBuffer_IsFrameAvailable(pCfg->pLocalRingBuffer, pCfg->uDataSize)) {
-        RingBuffer_Peek(pCfg->pLocalRingBuffer, (char*)tempFrame, pCfg->uDataSize);
-        uint64_t frameTime = *(uint64_t*)(tempFrame + pCfg->uDataSize - sizeof(uint64_t));
-        
-        if (frameTime >= u64TargetTimeUs) {
-            memcpy(pOutData, tempFrame, pCfg->uDataSize);
+
+    __disable_irq();
+    while (M33RingBuff_Pop(&pChan->sLocalRing, tempFrame)) {
+        uint64_t frameTimeUs = *(const uint64_t*)tempFrame;
+
+        if (frameTimeUs >= u64TargetTimeUs) {
+            for (uint32_t i = 0; i < pChan->uDataSize; i++) {
+                pOutData[i] = tempFrame[i];
+            }
             matchFound = true;
-            break; 
+            break;
         }
-        RingBuffer_Read(pCfg->pLocalRingBuffer, (char*)tempFrame, pCfg->uDataSize);
+        /* 时标早于目标时刻的旧帧直接弹出丢弃 (覆盖式历史，保证算法拿到最新鲜样本) */
     }
-    __enable_irq(); 
+    __enable_irq();
     return matchFound;
 }
 
-volatile TA35ToM33CtrlCmd* gp_ShmCtrlCmd   = (volatile TA35ToM33CtrlCmd*)0x38002000;
-volatile TA35ToM33PerceptionData* gp_ShmPerception = (volatile TA35ToM33PerceptionData*)0x38002100;
+/* ==========================================================================
+ * 导航控制指令下行 (分区5)：SHMReadData + LatchFlag 一致性快照
+ * ========================================================================== */
+bool GetNavControlCmdFromShm(TNavControlCmdStru* pOutCmd)
+{
+    if (pOutCmd == NULL) return false;
 
-void GetCrossCoreCmdAndPerception(TA35ToM33CtrlCmd* pOutCmd, TA35ToM33PerceptionData* pOutPercept) {
-    if (!gp_ShmCtrlCmd || !gp_ShmPerception) return;
-    __disable_irq();
-    if (pOutCmd)     memcpy((uint8_t*)pOutCmd, (const uint8_t*)gp_ShmCtrlCmd, sizeof(TA35ToM33CtrlCmd));
-    if (pOutPercept) memcpy((uint8_t*)pOutPercept, (const uint8_t*)gp_ShmPerception, sizeof(TA35ToM33PerceptionData));
-    __enable_irq();
+    TEnvelopeHeader hdr;
+    return SHMReadData(&hdr,
+                       (void*)pOutCmd,
+                       (volatile void*)&gp_AFC7ShmMap->navCmdPart.navCmd,
+                       sizeof(TNavControlCmdStru));
+}
+
+/* GPS 解析中断回写全局快照：ISR 单写者直写，读者 (FemtMesGPS_ReadAndPush) 临界区防读撕裂 */
+void AFCSensorRingBuff_SetGpsData(const TGpsData* pGps)
+{
+    if (pGps == NULL) return;
+    s_stGpsGlobal = *pGps;
+}
+
+/* 遥控解析中断回写全局快照：USART3 ISR 单写者直写，读者 (SBusRC_ReadAndPush) 临界区防读撕裂 */
+void AFCSensorRingBuff_SetRcData(const TRcData* pRc)
+{
+    if (pRc == NULL) return;
+    s_stRcSbusGlobal = *pRc;
+}
+
+/* ==========================================================================
+ * GPS 绝对时间与 PPS 硬件脉冲的时空对齐状态机
+ *   M33 EXTI 捕获 PPS 锁存本地时标，串口解析出 UTC 后判定配对有效性。
+ * ========================================================================== */
+void EvaluateGpsTimeValidity(TGpsData *pGpsData, uint32_t currentUtcMs)
+{
+    pGpsData->u32GpsUtcTimeMs = currentUtcMs;
+
+    if (g_bGPSPpsCaptured) {
+        uint64_t currentM33Time = GetM33StampTimeUs();
+
+        if ((currentM33Time - g_iGPSPpsStampTimeUs) < 200000ULL) {
+            pGpsData->u64TimeSampleUs = g_iGPSPpsStampTimeUs;
+            pGpsData->u8TimeValidFlag = 2;   /* UTC + PPS 联合对齐有效 */
+        } else {
+            pGpsData->u64TimeSampleUs = currentM33Time;
+            pGpsData->u8TimeValidFlag = 1;   /* 仅 UTC 有效 */
+        }
+        g_bGPSPpsCaptured = false;
+    } else {
+        pGpsData->u64TimeSampleUs = GetM33StampTimeUs();
+        pGpsData->u8TimeValidFlag = 1;
+    }
 }

@@ -6,19 +6,22 @@
  * 版    本 ： V7.01.260603
  * 描    述 ： FreeRTOS 多速率子任务容器，实现默认主根任务向基频控制环的无缝升级
  *******************************************************************************/
+#define CURRENT_FILE_NO   3
+#include "LogSysRunSts.h"
+// PRINT_FILE_MAP()
 /* USER CODE END Header */
 
 /* Includes ------------------------------------------------------------------*/
 #include "FreeRTOS.h"
 #include "task.h"
 #include "main.h"
-#include "FreeRTOS.h"
 #include "cmsis_os2.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "usart.h"
 #include "gpio.h"
+#include "tim.h"
 #include "AFCTask.h"
 /* USER CODE END Includes */
 
@@ -118,12 +121,8 @@ void initTaskScheduler(uint8_t iTask01Period, uint8_t iTask02Period, uint8_t iTa
         const osThreadAttr_t t3_attr = { .name = "Task03", .priority = osPriorityNormal, .stack_size = 1024 };
         Task03Handle = osThreadNew(lowThreadTask03, NULL, &t3_attr);
     }
-    
-    #ifdef __AFC7_ONLYM33_DEBUG_MODE__
-        const osThreadAttr_t v35_attr = { .name = "VirtA35", .priority = osPriorityBelowNormal, .stack_size = 1024 };
-        osThreadNew(Thread_Virtual_A35_Driver, NULL, &v35_attr);
-    #endif
 }
+
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void *argument);
@@ -180,9 +179,11 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
+    FUNC_DEF_ID(StartDefaultTask); // 直接填本函数名
+    OutSysRunPID(CURRENT_FILE_NO, RUNPID_FID_GEN(), USER_INIT_IDLE);
 
-  (void)argument;
-    
+    (void)argument;
+
     /* 1. 在这里根据加载完成的参数，动态装订派生 Task01~Task03 的线程拓扑 */
     initTaskScheduler(g_Task01PeriodMs, g_Task02PeriodMs, g_Task03PeriodMs);
 
@@ -190,7 +191,7 @@ void StartDefaultTask(void *argument)
     osThreadSetPriority(osThreadGetId(), osPriorityRealtime);
 
     /* 3. 🚨 闭环跳转：单向调用控制底座主循环外部死循环函数，控制权彻底移交 🚨 */
-    BaseThreadTask00(argument);
+    MainLoopTask(argument);
 
   /* USER CODE END StartDefaultTask */
 }
@@ -199,4 +200,3 @@ void StartDefaultTask(void *argument)
 /* USER CODE BEGIN Application */
 
 /* USER CODE END Application */
-

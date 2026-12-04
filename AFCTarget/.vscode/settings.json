@@ -14,5 +14,6 @@
     "cmake.openOutputOnConfigure": false,
 
     // 不显示 Presets 相关通知
-    "cmake.showOptionsMovedNotification": false
+    "cmake.showOptionsMovedNotification": false,
+    "cortex-debug.variableUseNaturalFormat": true
 }

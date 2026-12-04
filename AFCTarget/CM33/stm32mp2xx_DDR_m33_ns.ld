@@ -27,6 +27,9 @@ MEMORY
   
   /* 共享内存区 (按照阶段 1 基线) */
   VIRTIO_SHMEM  (rw)  : ORIGIN = 0x812F8000, LENGTH = 32K
+  
+  /* 🚨 3. 片上RAM：为提速，如低通滤波器，指定M33可访问的快速片上RAM，代替DDR慢速访问 🚨 */
+  M33_FAST_RAM (xrw) : ORIGIN = 0x0A060000, LENGTH = 0x20000
 }
 
 SECTIONS
@@ -46,7 +49,29 @@ SECTIONS
     . = ALIGN(8);
     KEEP(*(.resource_table))
     . = ALIGN(8);
-  } >FLASH
+  } >VIRTIO_SHMEM  /* 🚨 修改处：由 >FLASH 改为 >VIRTIO_SHMEM */
+
+/* 🚨 增加.m33_fast_bss Section */
+ /* M33片上高速BSS */
+  .m33_fast_bss (NOLOAD) :
+  {
+      . = ALIGN(8);
+      __m33_fast_bss_start__ = .;
+
+      KEEP(*(.m33_fast_bss))
+      KEEP(*(.m33_fast_bss.*))
+
+      . = ALIGN(8);
+      __m33_fast_bss_end__ = .;
+
+  } > M33_FAST_RAM
+
+/*
+  ASSERT(
+      SIZEOF(.m33_fast_bss) <= LENGTH(M33_FAST_RAM),
+      "ERROR: M33_FAST_RAM overflow"
+  );
+*/
 
   /* 合并后的程序代码段 */
   .text :

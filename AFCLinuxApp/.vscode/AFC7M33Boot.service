@@ -1,0 +1,22 @@
+[Unit]
+Description=AFC-7 Cortex-M33 Coprocessor Auto-Boot Service
+After=syslog.target network.target
+# 固件须已由 tasks.json 任务 "0.4" scp 至 /lib/firmware/AFCTarget.elf；
+# 若未部署则跳过启动，避免 remoteproc 报找不到固件。
+ConditionPathExists=/lib/firmware/AFCTarget.elf
+
+[Service]
+Type=oneshot
+# 启动前先尝试停止（容错防御）
+ExecStartPre=-/bin/sh -c 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null'
+# 加载固件名称（必须与 /lib/firmware 下的实际 ELF 名一致，即 AFCTarget.elf）
+ExecStartPre=/bin/sh -c 'echo AFCTarget.elf > /sys/class/remoteproc/remoteproc0/firmware'
+# 启动 M33
+ExecStart=/bin/sh -c 'echo start > /sys/class/remoteproc/remoteproc0/state'
+RemainAfterExit=yes
+
+# 停止服务的行为
+ExecStop=/bin/sh -c 'echo stop > /sys/class/remoteproc/remoteproc0/state'
+
+[Install]
+WantedBy=multi-user.target

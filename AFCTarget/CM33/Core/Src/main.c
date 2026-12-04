@@ -9,12 +9,18 @@
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
-  * This software is licensed under terms that can be found in the LICENSE file
+  * This software is licensed under terms that can  be found in the LICENSE file
   * in the root directory of this software component.
   * If no LICENSE file comes with this software, it is provided AS-IS.
   *
   ******************************************************************************
   */
+
+  // 本文件全局唯一编号，人工分配固定值
+#define CURRENT_FILE_NO   1
+#include "LogSysRunSts.h"
+// PRINT_FILE_MAP()
+
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
@@ -26,23 +32,27 @@
 #include "hpdma.h"
 #include "i2c.h"
 #include "ipcc.h"
-#include "openamp.h"
 #include "spi.h"
 #include "tim.h"
 #include "usart.h"
 #include "gpio.h"
+#include "stm32mp2xx_it.h"   // DWT_Init (4kHz 极速中断耗时监控的 DWT 周期计数器初始化)
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "stm32mp2xx.h"
 // #include "myir_board_defs.h"
 // #include "openamp.h"
+// #include "virt_uart.h"
 
 #define __GLOBAL_VAR_FIRST_USE__
 #include "AFCGlobalVar.h"
 #undef  __GLOBAL_VAR_FIRST_USE__
 
 #include "AFCTask.h"
+#include "AFCTestHarness.h"
+#include "ACGCommonAPI.h"
+#include "AFCMotor.h"   /* readMotorFromShm / bInitMotorAllFromCfg / motorDshotSendCmd 等执行器统一抽象层 */
 
 /* USER CODE END Includes */
 
@@ -73,12 +83,20 @@ void MX_FREERTOS_Init(void);
 /* USER CODE BEGIN PFP */
 // AFC-7飞控板的时钟合闸函数实现
 void AFC7_Hardware_Clock_Gating_On(void);
+// AFC-7 飞控板 MPU 分区与 Cache 高速公路初始化
+void AFC7_MPU_Cache_Config(void);
 /* 定义最可靠的串口发送函数，避免 printf 卡死 */
+
+ void AFC7_DCache_Enable(void);
+
+// 双核共享内存分区尺寸校验 (定义于独立模块 AFCSHMPartition.c，此处 extern 对接，避免头文件重定义)
+extern void CheckShmPartitionSizes(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+uint32_t testFreq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 /* USER CODE END 0 */
 
@@ -88,10 +106,9 @@ void AFC7_Hardware_Clock_Gating_On(void);
   */
 int main(void)
 {
-
   /* USER CODE BEGIN 1 */
 #ifdef __AFC7_DEBUG_MODE__
-    __asm volatile ("bkpt #0");  // 在Linux6.6.48中，必须使用该语句让M33核处于挂起状态，才能正常调试。
+  __asm volatile ("bkpt #0");
 #endif
   /* USER CODE END 1 */
 
@@ -101,41 +118,46 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+  /* ==== AFC-7 MPU/Cache 高速公路 (20261014) ====
+   * 区域0: DDR 0x80000000 256MB -> Normal 可缓存 (WBWA)，加速指令/数据访问
+   * 区域1: 跨核共享内存 VIRTIO_SHMEM 0x812F8000 32KB -> Device 不可缓存，保证 M33/A35 核间一致
+   *        (AFC-7 分区锚点 0x812F9000 = 基址 +0x1000，避开区首 remoteproc .resource_table)
+   * 顺序：先配 MPU 属性与区域 -> 再依次使能 MPU / ICACHE / DCACHE。 */
+
+  HAL_ICACHE_Enable();          // 20261014 开启指令缓存
+
+  /* 2026-11-22：暂时关闭 DCACHE。
+   * 根因：SHM 区(VIRTIO_SHMEM 0x812F8xxx)上的 SHM_DCACHE_CLEAN 命令 CMDENDF 永不置位，
+   * 每次写 SHM 都空等 1ms 超时、数据未刷回 DDR，导致 A35/GDB 读到旧值(表现为 GPS SHM 冻结)。
+   * 关 DCACHE 后 SHM 直写 DDR、天然一致，代价是内环变慢(见 memory: 关 DCACHE 时 ~263μs 超预算)。
+   * 后续正确修法：将 SHM 区配成 non-cacheable(MPU 或 RIF)，再重新开 DCACHE。 */
+  AFC7_DCache_Enable();         // 开启数据缓存
+
   AFC7_Hardware_Clock_Gating_On();
+
   /* USER CODE END Init */
 
-    /* Configure the system clock */
-  if(IS_DEVELOPER_BOOT_MODE())
-  {
-    SystemClock_Config();
-  }
-  else
-  {
-   SystemCoreClockUpdate();
-  }
+  // 统一配置M33完整时钟树，移除分支判断
+  SystemClock_Config();
+  // 刷新系统时钟全局变量（冗余但保留，兼容HAL库）
+  SystemCoreClockUpdate();
+  DWT_Init();   // 使能 DWT 周期计数器，供 4kHz 极速中断耗时监控与 GetM33StampTimeUs 使用
 
-  if(!IS_DEVELOPER_BOOT_MODE())
-  {
-    /* IPCC initialisation */
-    MX_IPCC1_Init();
-    /*Corpo Sync Initialization*/
-    CoproSync_Init();
-  }
-
-  /* OpenAmp initialisation ---------------------------------*/
-  // MX_OPENAMP_Init(RPMSG_REMOTE, NULL);
+  // 1. 移除分支，所有模式统一初始化IPCC（仿真/核间通知全局可用）
+  // MX_IPCC1_Init();
+  // CoproSync_Init(); // 🚨 恢复它，保证飞控底座健康
 
   /* USER CODE BEGIN SysInit */
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_HPDMA3_Init();
   MX_ADC1_Init();
   MX_ADC2_Init();
   MX_FDCAN1_Init();
   MX_FDCAN2_Init();
   MX_I2C1_Init();
+  MX_I2C2_Init();
   MX_I2C3_Init();
   MX_SPI1_Init();
   MX_SPI4_Init();
@@ -155,28 +177,38 @@ int main(void)
   MX_UART7_Init();
   /* USER CODE BEGIN 2 */
 
-  // 🚨 执行算法自检状态机加载、离散控制模型初始状态初值加载
-  AFCTaskInit();
-  /* USER CODE END 2 */
+ // 在M33启动阶段、任何滤波器调用之前，必须先清零高速数据区，确保滤波器状态和类型初始化为零
+  AFC_M33FastBssInit();
+
+// 暴力测试：详见\doc下md文档《AFC-7 异构双核共享存储架构设计与测试验证实施报告》
+// 取消下一行注释即可切入测试桩 (模块: AFCTestHarness.c/.h)
+//#define A35M33SHAREMEMTEST
+#ifdef A35M33SHAREMEMTEST
+  AFCTestHarnessRun(AFC_TEST_EVENT_STREAM); // 1:单次接收 2:单次发送 3:高频接收 4:高频发送 5:事件流压测
+#else
+  FUNC_DEF_ID(main); // 直接填本函数名
+  OutSysRunPID(CURRENT_FILE_NO, RUNPID_FID_GEN(), USER_INIT_HAL);
+  // 系统时钟已配置、外设已就绪：启动前做一次共享内存分区尺寸校验，结果经调试串口打印
+  CheckShmPartitionSizes();
+
+  // testFreq[0] = HAL_RCC_GetFreq(RCC_CLOCKTYPE_ICN_APB1); // 读取 M33 核心总线时钟，供调试打印
+  // testFreq[1] = HAL_RCC_GetFreq(RCC_CLOCKTYPE_ICN_APB2); // 读取 M33 核心总线时钟，供调试打印
+
+ /* USER CODE END 2 */
 
   /* Init scheduler */
   osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
-
   /* Start scheduler */
   osKernelStart();
 
   /* We should never get here as control is now taken by the scheduler */
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)  // 永远不会执行到这里
-  {
-    /* USER CODE END WHILE */
-    MainProc();
-    /* USER CODE BEGIN 3 */
-  }
-  /* USER CODE END 3 */
+   /* USER CODE BEGIN 3 */
+   
+  /* 调度启动后永不执行，删除旧裸机循环 */
+#endif
+   /* USER CODE END 3 */
 }
 
 /**
@@ -188,6 +220,78 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+// AFC-7 飞控板级支持包：MPU 分区 + Cache 高速公路初始化
+/**
+  * @brief  配置 Armv8-M (Cortex-M33) MPU 内存属性与区域，随后由调用方开启 Cache。
+  * @note   区域0 (DDR, 256MB) 设为 Normal 可缓存 WBWA；区域1 (跨核共享内存, 1MB)
+  *         设为 Device-nGnRnE 强序不可缓存，避免 M33 数据缓存与 A35 核间共享区不一致。
+  *         必须在任何外设 MX_XXX_Init() 与 DMA/核间通讯开始前调用。
+  * @retval None
+  */
+void AFC7_MPU_Cache_Config(void)
+{
+    MPU_Region_InitTypeDef     mpuRegion = {0};
+    MPU_Attributes_InitTypeDef mpuAttr   = {0};
+
+    HAL_MPU_Disable();
+
+    /* MAIR 属性槽0：Device-nGnRnE (强序) -> 仅用于真实外设寄存器 */
+    mpuAttr.Number     = MPU_ATTRIBUTES_NUMBER0;
+    mpuAttr.Attributes = MPU_DEVICE_NGNRNE;
+    HAL_MPU_ConfigMemoryAttributes(&mpuAttr);
+
+    /* MAIR 属性槽1：Normal 写回写分配可缓存 (0xFF) -> 用于加速 DDR */
+    mpuAttr.Number     = MPU_ATTRIBUTES_NUMBER1;
+    mpuAttr.Attributes = INNER_OUTER(MPU_WRITE_BACK | MPU_NON_TRANSIENT | MPU_RW_ALLOCATE);
+    HAL_MPU_ConfigMemoryAttributes(&mpuAttr);
+
+    /* 🚨 新增！MAIR 属性槽2：Normal Non-Cacheable (0x44) -> 专供共享内存！
+       既不使用缓存(保证双核同步)，又属于 Normal 内存(允许非对齐访问，绝对不死机) */
+    mpuAttr.Number     = MPU_ATTRIBUTES_NUMBER2;
+    mpuAttr.Attributes = 0x44; 
+    HAL_MPU_ConfigMemoryAttributes(&mpuAttr);
+
+    /* 区域0：DDR 0x80000000 ~ 0x8FFFFFFF (256MB) -> 走槽1 (Cacheable) */
+    mpuRegion.Enable           = MPU_REGION_ENABLE;
+    mpuRegion.Number           = MPU_REGION_NUMBER0;
+    mpuRegion.BaseAddress      = 0x80000000U;
+    mpuRegion.LimitAddress     = 0x8FFFFFFFU;
+    mpuRegion.AccessPermission = MPU_REGION_ALL_RW;
+    mpuRegion.DisableExec      = MPU_INSTRUCTION_ACCESS_ENABLE; 
+    mpuRegion.IsShareable      = MPU_ACCESS_NOT_SHAREABLE;
+    mpuRegion.AttributesIndex  = MPU_ATTRIBUTES_NUMBER1;
+    HAL_MPU_ConfigRegion(&mpuRegion);
+
+    /* 🚨 区域1：共享内存 VIRTIO_SHMEM 0x812F8000 ~ 0x812FFFFF (32KB) -> 走槽2 (Normal Non-Cacheable)
+     *   (AFC-7 分区锚点 0x812F9000 = 基址 +0x1000，避开区首 remoteproc .resource_table) */
+    mpuRegion.Enable           = MPU_REGION_ENABLE;
+    mpuRegion.Number           = MPU_REGION_NUMBER1;
+    mpuRegion.BaseAddress      = 0x812F8000U;
+    mpuRegion.LimitAddress     = 0x812FFFFFU;    // 0x812F8000 + 32K -1
+    mpuRegion.AccessPermission = MPU_REGION_ALL_RW;
+    mpuRegion.DisableExec      = MPU_INSTRUCTION_ACCESS_DISABLE; 
+    mpuRegion.IsShareable      = MPU_ACCESS_OUTER_SHAREABLE;   // 允许跨核共享
+    mpuRegion.AttributesIndex  = MPU_ATTRIBUTES_NUMBER2; // 🚨 使用 0x44 属性槽
+    HAL_MPU_ConfigRegion(&mpuRegion);
+
+    HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+}
+
+/* 使能 DCACHE（最小化直接寄存器版，因 HAL 缺 stm32mp2xx_hal_dcache.c/.h）
+   * DCACHE = 16KB 数据缓存，位于 M33 S-AHB 总线，缓存 MPU/默认属性标记为可缓存的数据区 */
+  void AFC7_DCache_Enable(void)
+  {
+      /* 1. 全缓存失效，清掉可能残留的脏数据 */
+      DCACHE_NS->CR |= DCACHE_CR_CACHEINV;
+      while ((DCACHE_NS->SR & DCACHE_SR_BUSYF) != 0U) {
+      }
+      
+      /* 2. 使能 DCACHE */
+      DCACHE_NS->CR |= DCACHE_CR_EN;
+      while ((DCACHE_NS->CR & DCACHE_CR_EN) == 0U) {
+      }
+  }
+
 // AFC-7飞控板的时钟合闸函数实现
 /**
   * @brief  飞控板级支持包：硬件时钟总线强行常开配置
@@ -215,16 +319,18 @@ void AFC7_Hardware_Clock_Gating_On(void)
     /* ==================================================================
      * 2. 基础系统时钟与核心核间通讯 (IPCC1 + HPDMA1)
      * ================================================================== */
-    // __HAL_RCC_TIM6_CLK_ENABLE();   // 关键死穴：HAL 库自身的 Timebase Source (TIM6)
+    __HAL_RCC_TIM6_CLK_ENABLE();   // 关键死穴：HAL 库自身的 Timebase Source (TIM6)
     // __HAL_RCC_IPCC1_CLK_ENABLE();  // 📢 核间通讯时钟：确保 M33 与 A35 通过 OpenAMP 交互时不卡死
     // __HAL_RCC_HPDMA1_CLK_ENABLE(); // 高性能 DMA1 时钟：用于传感器数据的无感搬运
     // __HAL_RCC_HPDMA2_CLK_ENABLE(); // 高性能 DMA2 时钟：用于传感器数据的无感搬运
+    
 
     /* ==================================================================
      * 3. 强行开启片内共享内存依赖的全部 SRAM 时钟
      * ================================================================== */
     // __HAL_RCC_SYSRAM_CLK_ENABLE();   // 开启系统级 SRAM 总线时钟
     // __HAL_RCC_BKPSRAM_CLK_ENABLE();  // 开启备份 SRAM 时钟
+    // __HAL_RCC_RETRAM_CLK_ENABLE();
 
     /* ==================================================================
      * 4. 模拟采样外设 (ADC1 & ADC2)
@@ -240,6 +346,7 @@ void AFC7_Hardware_Clock_Gating_On(void)
      * 6. 板载传感器与通信总线 (I2C & SPI)
      * ================================================================== */
     __HAL_RCC_I2C1_CLK_ENABLE();
+    __HAL_RCC_I2C2_CLK_ENABLE();
     __HAL_RCC_I2C3_CLK_ENABLE();
 
     __HAL_RCC_SPI1_CLK_ENABLE();
@@ -272,7 +379,7 @@ void AFC7_Hardware_Clock_Gating_On(void)
     __HAL_RCC_USART3_CLK_ENABLE();
     __HAL_RCC_USART6_CLK_ENABLE();
 
-    /* ==================================================================
+     /* ==================================================================
      * 9. 硬件同步屏障 (确保所有总线供电和时钟完全稳定)
      * ================================================================== */
     __DSB(); // Data Synchronization Barrier (数据同步屏障：确保所有时钟寄存器写入已完成)
@@ -282,7 +389,7 @@ void AFC7_Hardware_Clock_Gating_On(void)
 void AFC7_Trigger_System_Hot_Reset(void)
 {
 // 1. 🚨 精准检测：如果不是冷启动（PORRSTF位为0），说明是调试器热复位进来的
-    if ((RCC->HWRSTSCLRR & RCC_HWRSTSCLRR_PORRSTF) == 0) 
+    if ((RCC->HWRSTSCLRR & RCC_HWRSTSCLRR_PORRSTF) == 0)
     {
         /* ----------------------------------------------------------------- */
         /* 🤝 局部清洗：不触发系统复位，只对 M33 侧可见的外设进行软清洗 */
@@ -347,7 +454,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-
+  /* 注：DShot 已改为单次 DMA（setMotorVal 每次发 1 帧，发完即停，对齐 Betaflight），
+   * 无需完成中断，也无需在此 PeriodElapsed 回调里重启 DMA。 */
   /* USER CODE END Callback 1 */
 }
 

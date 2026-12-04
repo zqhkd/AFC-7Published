@@ -1,2 +1,9 @@
-# 在项目根目录创建 .gitattributes 文件
-* text=auto eol=lf
+# 源码统一用 LF
+*.c   text eol=lf
+*.h   text eol=lf
+*.md  text eol=lf
+
+# 二进制文件不要转换
+*.bin binary
+*.hex binary
+*.a   binary

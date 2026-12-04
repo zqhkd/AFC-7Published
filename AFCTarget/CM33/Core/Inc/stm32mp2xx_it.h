@@ -53,6 +53,7 @@ void BusFault_Handler(void);
 void UsageFault_Handler(void);
 void SecureFault_Handler(void);
 void DebugMon_Handler(void);
+void EXTI2_14_IRQHandler(void);
 void HPDMA3_Channel0_IRQHandler(void);
 void HPDMA3_Channel1_IRQHandler(void);
 void HPDMA3_Channel4_IRQHandler(void);
@@ -82,7 +83,7 @@ void TIM13_IRQHandler(void);
 void TIM14_IRQHandler(void);
 void RCC_WAKEUP_IRQHandler(void);
 /* USER CODE BEGIN EFP */
-
+void DWT_Init(void);
 /* USER CODE END EFP */
 
 #ifdef __cplusplus

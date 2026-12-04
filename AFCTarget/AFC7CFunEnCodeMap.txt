@@ -1,0 +1,15 @@
+===== AFC7 M33 编码映射表 =====
+工程版本: V2.07.260701
+编译时间: 2026-07-01 16:14:10
+================================
+【文件映射 FileNo --> 文件名】
+FILE_ID:1 --> /home/zqhkd/AFC-7/AFCTarget/CM33/Core/Src/main.c
+FILE_ID:3 --> /home/zqhkd/AFC-7/AFCTarget/CM33/Core/Src/freertos.c
+FILE_ID:2 --> /home/zqhkd/AFC-7/AFCTarget/CM33/DevLIB/Src/AFCTask.c
+
+【函数映射 FuncID --> 文件路径:函数名】
+FUNC_ID:1--> /home/zqhkd/AFC-7/AFCTarget/CM33/Core/Src/freertos.c:StartDefaultTask
+FUNC_ID:2--> /home/zqhkd/AFC-7/AFCTarget/CM33/Core/Src/main.c:main
+FUNC_ID:3--> /home/zqhkd/AFC-7/AFCTarget/CM33/DevLIB/Src/AFCTask.c:AFCTaskInit
+FUNC_ID:4--> /home/zqhkd/AFC-7/AFCTarget/CM33/DevLIB/Src/AFCTask.c:initAFCPara
+FUNC_ID:5--> /home/zqhkd/AFC-7/AFCTarget/CM33/DevLIB/Src/AFCTask.c:initUserSimulinkPara

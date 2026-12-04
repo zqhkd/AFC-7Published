@@ -39,10 +39,11 @@ string(TOUPPER "${CMAKE_BUILD_TYPE}" BUILD_TYPE_UPPER)
 if(BUILD_TYPE_UPPER STREQUAL "DEBUG")
     # 调试模式：开启硬件断点陷阱。PUBLIC 确保所有依赖此目标的源文件都能看到宏
     target_compile_definitions(${CMAKE_PROJECT_NAME} PUBLIC __AFC7_DEBUG_MODE__)
-    message(STATUS ">>>> [AFC7] Build Mode: Debug (bkpt #0 enabled)")
+    message(STATUS ">>>> [AFC7] Build Mode: Debug (No encode map log)")
 else()
-    # 发布模式（Release）：禁用调试宏，保证连续运行不崩溃
-    message(STATUS ">>>> [AFC7] Build Mode: Release (Ready for mission)")
+    # Release：定义ENCODE_TABLE_EXPORT宏，进入导出分支
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PUBLIC ENCODE_TABLE_EXPORT)
+    message(STATUS ">>>> [AFC7] Build Mode: Release (Generate encode map file)")
 endif()
 
 set(CMAKE_CXX_COMPILER_FORCED "true")
@@ -64,15 +65,16 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # ===================== 【新增：用户自定义库目录配置】 =====================
-# 1. 添加 3 个自定义目录的头文件路径（Inc）
+# 1. 添加头文件路径（Inc）— 含 A35/M33 共用目录 Common/
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/DevLIB/Inc
     ${CMAKE_CURRENT_SOURCE_DIR}/AlgLIB/Inc
     ${CMAKE_CURRENT_SOURCE_DIR}/Simulink/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Common
 )
 
 # 2. 递归搜索 3 个自定义目录下的所有 .c 源文件（Src）
-file(GLOB_RECURSE USER_LIB_SOURCES
+file(GLOB_RECURSE USER_LIB_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/DevLIB/Src/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/AlgLIB/Src/*.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Simulink/Src/*.c
@@ -85,9 +87,10 @@ file(GLOB_RECURSE USER_LIB_SOURCES
 #     ${CMAKE_CURRENT_SOURCE_DIR}/Simulink/Src/*.cpp
 # )
 
-# 4. 将自定义源文件加入工程编译列表
+# 4. 将自定义源文件加入工程编译列表（含 Common/ 共用文件）
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${USER_LIB_SOURCES}
+    # 旧版 AFC7SharedMemMap.c 已废弃移除，通用传输 API 迁至 AFCSHMPartition.c
     # ${USER_LIB_CPP_SOURCES}  # C++ 代码启用
 )
 # ========================================================================

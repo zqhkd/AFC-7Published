@@ -13,6 +13,14 @@
 #include "stm32mp2xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "AFCGlobalDef.h"
+#include "AFCGlobalVar.h"
+#include "AFCTask.h"
+#include "LogSysRunSts.h"
+#include "AFCSHMComm.h"   // gp_AFC7ShmMap (分区4 字段级锁存直写，经 AFCTask.c 内环推入)
+#include "AFCGpsCom.h"    // ProGpsComRcvIRQ (USART6 IDLE 中断 → GPS 帧解析)
+#include "AFCRcCom.h"     // ProRcComRcvIRQ (USART3 IDLE 中断 → 遥控帧解析)
+#include "MTF02.h"        // ProMTF02ComRcvIRQ (UART4 IDLE 中断 → 光流帧解析)
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -43,6 +51,16 @@ extern UART_HandleTypeDef huart5;
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* 4kHz 极速中断耗时监控：DWT 周期计数器每微秒周期数 (由 DWT_Init 按系统时钟初始化) */
+static volatile uint32_t s_u32CyclesPerUs = 0U;
+
+void DWT_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* 使能 DWT 跟踪单元 */
+    DWT->CYCCNT = 0U;
+    DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;             /* 使能周期计数器 */
+    s_u32CyclesPerUs = SystemCoreClock / 1000000U;    /* 每微秒周期数 (如 200MHz -> 200) */
+}
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -189,6 +207,29 @@ void DebugMon_Handler(void)
 /* For the available peripheral interrupt handler names,                      */
 /* please refer to the startup file (startup_stm32mp2xx.s).                    */
 /******************************************************************************/
+
+/**
+  * @brief This function handles EXTI line14 interrupt.
+  */
+void EXTI2_14_IRQHandler(void)
+{
+  /* USER CODE BEGIN EXTI2_14_IRQn 0 */
+    // 1. 清除 EXTI 硬件中断标志位
+
+  /* USER CODE END EXTI2_14_IRQn 0 */
+  HAL_GPIO_EXTI_IRQHandler(GPS_PPS_IN_Pin);
+  /* USER CODE BEGIN EXTI2_14_IRQn 1 */
+
+  // 2. 瞬间抓取底层硬件时标 (绝对零延迟，不受 FreeRTOS 临界区干扰)
+  g_iGPSPpsStampTimeUs = GetM33StampTimeUs();
+
+  // 3. 置位纯全局变量标志，交由低优先级串口任务或后台守护任务去匹配
+  g_bGPSPpsCaptured = true;
+
+  // 🚨 铁律警告：这里绝对不能调用任何带 FromISR 后缀的 FreeRTOS 队列或信号量函数！
+    
+  /* USER CODE END EXTI2_14_IRQn 1 */
+}
 
 /**
   * @brief This function handles HPDMA3 Channel 0 global interrupt.
@@ -378,12 +419,90 @@ void TIM2_IRQHandler(void)
 void TIM4_IRQHandler(void)
 {
   /* USER CODE BEGIN TIM4_IRQn 0 */
-
   /* USER CODE END TIM4_IRQn 0 */
   HAL_TIM_IRQHandler(&htim4);
   /* USER CODE BEGIN TIM4_IRQn 1 */
 
   /* USER CODE END TIM4_IRQn 1 */
+}
+
+/**
+  * @brief This function handles TIM5 global interrupt.
+  */
+void TIM5_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM5_IRQn 0 */
+
+  /* USER CODE END TIM5_IRQn 0 */
+  HAL_TIM_IRQHandler(&htim5);
+  /* USER CODE BEGIN TIM5_IRQn 1 */
+
+  /* USER CODE END TIM5_IRQn 1 */
+}
+
+/**
+  * @brief This function handles TIM6 global interrupt.
+  */
+void TIM6_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM6_IRQn 0 */
+
+  /* USER CODE END TIM6_IRQn 0 */
+  if (htim6.Instance != NULL) {
+    HAL_TIM_IRQHandler(&htim6);
+  }
+  else
+  {
+  /* Disable theTIM6global Interrupt */
+    HAL_NVIC_DisableIRQ(TIM6_IRQn);
+  }
+  /* USER CODE BEGIN TIM6_IRQn 1 */
+
+  /* USER CODE END TIM6_IRQn 1 */
+}
+
+/**
+  * @brief This function handles TIM12 global interrupt.
+  */
+void TIM12_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM12_IRQn 0 */
+  // 启动内环控制回路：角速度控制回路 (采集 + 滤波 + 内环 + 混控)
+  AngularVelocityCtrlLoop();
+
+  /* USER CODE END TIM12_IRQn 0 */
+  HAL_TIM_IRQHandler(&htim12);
+  /* USER CODE BEGIN TIM12_IRQn 1 */
+
+  /* USER CODE END TIM12_IRQn 1 */
+}
+
+/**
+  * @brief This function handles TIM13 global interrupt.
+  */
+void TIM13_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM13_IRQn 0 */
+
+  /* USER CODE END TIM13_IRQn 0 */
+  HAL_TIM_IRQHandler(&htim13);
+  /* USER CODE BEGIN TIM13_IRQn 1 */
+
+  /* USER CODE END TIM13_IRQn 1 */
+}
+
+/**
+  * @brief This function handles TIM14 global interrupt.
+  */
+void TIM14_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM14_IRQn 0 */
+
+  /* USER CODE END TIM14_IRQn 0 */
+  HAL_TIM_IRQHandler(&htim14);
+  /* USER CODE BEGIN TIM14_IRQn 1 */
+
+  /* USER CODE END TIM14_IRQn 1 */
 }
 
 /**
@@ -408,24 +527,12 @@ void USART3_IRQHandler(void)
   /* USER CODE BEGIN USART3_IRQn 0 */
 
   /* USER CODE END USART3_IRQn 0 */
-  HAL_UART_IRQHandler(&huart3);
+  /* 遥控串口 DMA 空闲中断：寄存器级 ProRcComRcvIRQ 全权处理 IDLE 帧检测 + ORE 溢出恢复。
+     不走 HAL_UART_IRQHandler —— 与 USART6 同理：HAL_DMA_Abort 在 HPDMA3 上死等 SUSPF 死锁。 */
+  ProRcComRcvIRQ();
   /* USER CODE BEGIN USART3_IRQn 1 */
 
   /* USER CODE END USART3_IRQn 1 */
-}
-
-/**
-  * @brief This function handles TIM5 global interrupt.
-  */
-void TIM5_IRQHandler(void)
-{
-  /* USER CODE BEGIN TIM5_IRQn 0 */
-
-  /* USER CODE END TIM5_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim5);
-  /* USER CODE BEGIN TIM5_IRQn 1 */
-
-  /* USER CODE END TIM5_IRQn 1 */
 }
 
 /**
@@ -436,7 +543,9 @@ void UART4_IRQHandler(void)
   /* USER CODE BEGIN UART4_IRQn 0 */
 
   /* USER CODE END UART4_IRQn 0 */
-  HAL_UART_IRQHandler(&huart4);
+  /* MTF02 光流串口 DMA 空闲中断：寄存器级 ProMTF02ComRcvIRQ 全权处理 IDLE 帧检测 + ORE 溢出恢复。
+     不走 HAL_UART_IRQHandler —— 与 USART6/3 同理：HAL_DMA_Abort 在 HPDMA3 上死等 SUSPF 死锁。 */
+  ProMTF02ComRcvIRQ();
   /* USER CODE BEGIN UART4_IRQn 1 */
 
   /* USER CODE END UART4_IRQn 1 */
@@ -479,27 +588,6 @@ void UART5_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles TIM6 global interrupt.
-  */
-void TIM6_IRQHandler(void)
-{
-  /* USER CODE BEGIN TIM6_IRQn 0 */
-
-  /* USER CODE END TIM6_IRQn 0 */
-  if (htim6.Instance != NULL) {
-    HAL_TIM_IRQHandler(&htim6);
-  }
-  else
-  {
-  /* Disable theTIM6global Interrupt */
-    HAL_NVIC_DisableIRQ(TIM6_IRQn);
-  }
-  /* USER CODE BEGIN TIM6_IRQn 1 */
-
-  /* USER CODE END TIM6_IRQn 1 */
-}
-
-/**
   * @brief This function handles USART6 global interrupt.
   */
 void USART6_IRQHandler(void)
@@ -507,7 +595,11 @@ void USART6_IRQHandler(void)
   /* USER CODE BEGIN USART6_IRQn 0 */
 
   /* USER CODE END USART6_IRQn 0 */
-  HAL_UART_IRQHandler(&huart6);
+  /* GPS 串口 DMA 空闲中断：寄存器级 ProGpsComRcvIRQ 全权处理 IDLE 帧检测 + ORE 溢出恢复。
+     不走 HAL_UART_IRQHandler —— 它在 DMA RX 遇 ORE 时会把 RxState 复位为 READY，
+     导致 ProGpsComRcvIRQ 的 DMA-就绪 guard 误判并关掉 IDLE 中断；且其 HAL_DMA_Abort
+     在 HPDMA3 上会死等 SUSPF 造成死锁。 */
+  ProGpsComRcvIRQ();
   /* USER CODE BEGIN USART6_IRQn 1 */
 
   /* USER CODE END USART6_IRQn 1 */
@@ -556,48 +648,6 @@ void IPCC1_TX_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles TIM12 global interrupt.
-  */
-void TIM12_IRQHandler(void)
-{
-  /* USER CODE BEGIN TIM12_IRQn 0 */
-
-  /* USER CODE END TIM12_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim12);
-  /* USER CODE BEGIN TIM12_IRQn 1 */
-
-  /* USER CODE END TIM12_IRQn 1 */
-}
-
-/**
-  * @brief This function handles TIM13 global interrupt.
-  */
-void TIM13_IRQHandler(void)
-{
-  /* USER CODE BEGIN TIM13_IRQn 0 */
-
-  /* USER CODE END TIM13_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim13);
-  /* USER CODE BEGIN TIM13_IRQn 1 */
-
-  /* USER CODE END TIM13_IRQn 1 */
-}
-
-/**
-  * @brief This function handles TIM14 global interrupt.
-  */
-void TIM14_IRQHandler(void)
-{
-  /* USER CODE BEGIN TIM14_IRQn 0 */
-
-  /* USER CODE END TIM14_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim14);
-  /* USER CODE BEGIN TIM14_IRQn 1 */
-
-  /* USER CODE END TIM14_IRQn 1 */
-}
-
-/**
   * @brief This function handles RCC wake-up interrupt.
   */
 void RCC_WAKEUP_IRQHandler(void)
@@ -614,47 +664,47 @@ void RCC_WAKEUP_IRQHandler(void)
 /* USER CODE BEGIN 1 */
 void HAL_IPCC_RxCallback(IPCC_HandleTypeDef *hipcc, uint32_t ChannelIndex, IPCC_CHANNELDirTypeDef ChannelDir)
 {
-    (void)hipcc;
-    (void)ChannelDir;
+    // (void)hipcc;
+    // (void)ChannelDir;
 
-    /* 物理通道 0：仿真及外部主控指令总线核心通道 */
-    if (ChannelIndex == 0) 
-    {
-        uint64_t u64SimA35TimeUs = 0;
-        TSimSens tTmpSens;
+    // /* 物理通道 0：仿真及外部主控指令总线核心通道 */
+    // if (ChannelIndex == 0) 
+    // {
+    //     uint64_t u64SimA35TimeUs = 0;
+    //     TSimSens tTmpSens;
         
-        /* A. 空间对标：原汁原味地从共享中继区提取外部仿真机下发的传感要素数据 */
-        vReadSimDataPacket(&tTmpSens, &u64SimA35TimeUs);
+    //     /* A. 空间对标：原汁原味地从共享中继区提取外部仿真机下发的传感要素数据 */
+    //     vReadSimDataPacket(&tTmpSens, &u64SimA35TimeUs);
         
-        /* B. 🚨 时间对标（时轴逆向投影）：利用固定的 T0 快照线消除 ROS2 的搬运时间抖动 */
-        if (p_T0Snapshot->bIsT0Latched == 1)
-        {
-            // 相对仿真机零点的净流逝微秒增量
-            uint64_t u64DeltaRunUs = u64SimA35TimeUs - p_T0Snapshot->t0_A35_us;
-            // 刚性投影至本地控制轴：u64AlignedM33TimeUs = t0_M33 + Delta_t
-            tTmpSens.u64TimeStampUs = p_T0Snapshot->t0_M33_us + u64DeltaRunUs; 
-        }
-        else
-        {
-            tTmpSens.u64TimeStampUs = getFcsM33TimeUs(); // 时轴未合闸前的安全防御
-        }
+    //     /* B. 🚨 时间对标（时轴逆向投影）：利用固定的 T0 快照线消除 ROS2 的搬运时间抖动 */
+    //     if (p_T0Snapshot->bIsT0Latched == 1)
+    //     {
+    //         // 相对仿真机零点的净流逝微秒增量
+    //         uint64_t u64DeltaRunUs = u64SimA35TimeUs - p_T0Snapshot->t0_A35_us;
+    //         // 刚性投影至本地控制轴：u64AlignedM33TimeUs = t0_M33 + Delta_t
+    //         tTmpSens.u64TimeStampUs = p_T0Snapshot->t0_M33_us + u64DeltaRunUs; 
+    //     }
+    //     else
+    //     {
+    //         tTmpSens.u64TimeStampUs = GetM33StampTimeUs(); // 时轴未合闸前的安全防御
+    //     }
 
-        /* C. 分流多率无锁压栈：若处于仿真模式，直接改写 M33 普通内存缓冲区实体指针，实现孪生重叠 */
-        if (bIsHilSimulationMode())
-        {
-            TIMUFrame sIMUFrame;
-            sIMUFrame.fGyroX = tTmpSens.gyro[0];
-            sIMUFrame.fGyroY = tTmpSens.gyro[1];
-            sIMUFrame.fGyroZ = tTmpSens.gyro[2];
-            sIMUFrame.fAccX  = tTmpSens.acc[0];
-            sIMUFrame.fAccY  = tTmpSens.acc[1];
-            sIMUFrame.fAccZ  = tTmpSens.acc[2];
-            sIMUFrame.u64TimeStampUs = tTmpSens.u64TimeStampUs; // 已经纯净化对标后的硬微秒戳
+    //     /* C. 分流多率无锁压栈：若处于仿真模式，直接改写 M33 普通内存缓冲区实体指针，实现孪生重叠 */
+    //     if (bIsHilSimulationMode())
+    //     {
+    //         TIMUFrame sIMUFrame;
+    //         sIMUFrame.fGyroX = tTmpSens.gyro[0];
+    //         sIMUFrame.fGyroY = tTmpSens.gyro[1];
+    //         sIMUFrame.fGyroZ = tTmpSens.gyro[2];
+    //         sIMUFrame.fAccX  = tTmpSens.acc[0];
+    //         sIMUFrame.fAccY  = tTmpSens.acc[1];
+    //         sIMUFrame.fAccZ  = tTmpSens.acc[2];
+    //         sIMUFrame.u64TimeStampUs = tTmpSens.u64TimeStampUs; // 已经纯净化对标后的硬微秒戳
             
-            /* 刚性推入 M33 本地普通内存区专属 IMU 环形缓冲区，满帧滚动循环覆盖 */
-            g_sIMURingBuffer[g_u8IMUWriteIdx] = sIMUFrame;
-            g_u8IMUWriteIdx = (g_u8IMUWriteIdx + 1) % 32; // 矩阵规划深度为 32 帧
-        }
-    }
+    //         /* 刚性推入 M33 本地普通内存区专属 IMU 环形缓冲区，满帧滚动循环覆盖 */
+    //         g_sIMURingBuffer[g_u8IMUWriteIdx] = sIMUFrame;
+    //         g_u8IMUWriteIdx = (g_u8IMUWriteIdx + 1) % 32; // 矩阵规划深度为 32 帧
+    //     }
+    // }
 }
 /* USER CODE END 1 */

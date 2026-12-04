@@ -1,0 +1,42 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "0. Rebuild & Install MAVSDK SysLib (Long Time)",
+            "type": "shell",
+            "command": "source ${env:ST_MP2_SDK_PATH}/environment-setup-cortexa35-ostl-linux && export CFLAGS=\"--sysroot=${ST_MP2_SDK_PATH}/sysroots/cortexa35-ostl-linux\" && export CXXFLAGS=\"--sysroot=${ST_MP2_SDK_PATH}/sysroots/cortexa35-ostl-linux\" && export LDFLAGS=\"--sysroot=${ST_MP2_SDK_PATH}/sysroots/cortexa35-ostl-linux\" && cmake -B build_lib -S . -DBUILD_MAVSDK=ON -DBUILD_SHARED_LIBS=OFF -DENABLED_PLUGINS=\"telemetry_server;action_server;mavlink_direct_server;param_server;mission_raw_server;info;ftp;camera_server\" && cmake --build build_lib --target mavsdk -j4 && mkdir -p AFCSysLib/MAVSDK/Inc/mavsdk/plugins AFCSysLib/MAVSDK/Lib && cp -r third_party/MAVSDK/cpp/src/mavsdk/core/include/mavsdk/. AFCSysLib/MAVSDK/Inc/mavsdk/ && cp -r third_party/MAVSDK/cpp/src/mavsdk/plugins/*/include/plugins/. AFCSysLib/MAVSDK/Inc/mavsdk/plugins/ && find build_lib -name \"libmavsdk*.a\" -exec cp {} AFCSysLib/MAVSDK/Lib/ \\; && echo '=== 自检 1：param_server.hpp 是否落位 ===' && ls -l AFCSysLib/MAVSDK/Inc/mavsdk/plugins/param_server/param_server.hpp && echo '=== 自检 2：ParamServer 符号数量 (应大于0) ===' && nm -C AFCSysLib/MAVSDK/Lib/libmavsdk.a | grep -c 'mavsdk::ParamServer' || true",
+            "group": "build",
+            "problemMatcher": ["$gcc"],
+            "detail": "🚨 [耗时约15分钟] 编译 MAVSDK 并自动提取头文件与静态库到 AFCSysLib 目录。"
+        },
+        {
+            "label": "1. Pure Build (Local WSL2)",
+            "type": "shell",
+            "command": "source ${env:ST_MP2_SDK_PATH}/environment-setup-cortexa35-ostl-linux && ([ -f build/CMakeCache.txt ] || cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=\"-Wno-address-of-packed-member\" -DCMAKE_POLICY_VERSION_MINIMUM=3.5) && cmake --build build -j4",
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "2. Deploy & Run (Fast)",
+            "type": "shell",
+            "command": "cd ${workspaceFolder} && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'killall -9 ${workspaceFolderBasename} 2>/dev/null || true' && scp build/${workspaceFolderBasename} ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:~/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'chmod +x ~/${workspaceFolderBasename} && ~/${workspaceFolderBasename}'",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "3. Build, Deploy & Run (Full Step)",
+            "type": "shell",
+            "command": "source ${env:ST_MP2_SDK_PATH}/environment-setup-cortexa35-ostl-linux && ([ -f build/CMakeCache.txt ] || cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=\"-Wno-address-of-packed-member\" -DCMAKE_POLICY_VERSION_MINIMUM=3.5) && cmake --build build -j4 && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'killall -9 ${workspaceFolderBasename} 2>/dev/null || true' && scp build/${workspaceFolderBasename} ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:~/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'chmod +x ~/${workspaceFolderBasename} && ~/${workspaceFolderBasename}'",
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "4. Start GDB Server (For Debug)",
+            "type": "shell",
+            "command": "source ${env:ST_MP2_SDK_PATH}/environment-setup-cortexa35-ostl-linux && ([ -f build/CMakeCache.txt ] || cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=\"-Wno-address-of-packed-member\" -DCMAKE_POLICY_VERSION_MINIMUM=3.5) && cmake --build build -j4 && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'killall -9 gdbserver ${workspaceFolderBasename} 2>/dev/null || true' && scp build/${workspaceFolderBasename} ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP}:~/ && ssh ${env:AFC7_BOARD_USER}@${env:AFC7_BOARD_IP} 'gdbserver :1234 ~/${workspaceFolderBasename} > /tmp/gdb_out.log 2>&1 &'",
+            "group": "build",
+            "presentation": { "reveal": "silent", "close": true },
+            "problemMatcher": ["$gcc"]
+        }
+    ]
+} 

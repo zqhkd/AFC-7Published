@@ -33,6 +33,14 @@ int TLD257RtTask(void);
 // 模块7: ENET1 TSN高实时双核架构顶层框架程序测试
 int TLD257TsnCoreFrame(void);
 
+/**
+ * @brief 启动异构双核共享内存专项测试交互菜单
+ * @retval 0: 正常退出, -1: 初始化失败
+ */
+int A35LinuxShareMemTest(void);
+
+int A35LinuxShareConstraintVerify(void);
+
 #endif
 
 /************************ (C) COPYRIGHT ACG co. *****END OF FILE****/

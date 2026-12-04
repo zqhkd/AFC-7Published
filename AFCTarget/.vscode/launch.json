@@ -10,24 +10,45 @@
             "cwd": "${workspaceFolder}",
             "executable": "${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf",
             "device": "STM32MP257",
-            "targetArchitecture": "arm", 
+            // "targetArchitecture": "arm", 
             "gdbPath": "${env:AFC7_GDB}",
             "objdumpPath": "arm-none-eabi-objdump",
-            "nmPath": "arm-none-eabi-nm",
-            "serverpath": "${workspaceFolder}/.vscode/.afc7_openocd.sh",
-            "tclPort": 50020,
-            "telnetPort": 50021,
+            // "nmPath": "arm-none-eabi-nm",
+            "serverpath": "${workspaceFolder}/.vscode/afc7OpenOcd.sh",
+            // "tclPort": 50020,
+            // "telnetPort": 50021,
+            "liveWatch": {
+                "enabled": true,
+                "samplesPerSecond": 4,
+                "readOnStop": true
+            },
             "configFiles": [
                 "interface/stlink-dap.cfg",
                 "target/stm32mp25x.cfg",
                 "${workspaceFolder}/.vscode/m33_debug.cfg"
             ],
-            "preLaunchTask": "3. Auto-Prepare for Debug", 
+            "preLaunchTask": "2. Auto-Prepare for Debug",
             "svdFile": "${workspaceFolder}/stm32mp25_cm33.svd",
-            "overrideLaunchCommands": [
-                "monitor reset halt", // 🚨 强行复位并停止
+            "overrideRestartCommands": [
                 "monitor halt"
+            ]
+        },
+        {
+            "name": "M33 Attach (只连不烧，读 Release obsT)",
+            "type": "cortex-debug",
+            "request": "attach",
+            "servertype": "openocd",
+            "cwd": "${workspaceFolder}",
+            "executable": "${workspaceFolder}/CM33/build/${workspaceFolderBasename}.elf",
+            "device": "STM32MP257",
+            "gdbPath": "${env:AFC7_GDB}",
+            "serverpath": "${workspaceFolder}/.vscode/afc7OpenOcd.sh",
+            "configFiles": [
+                "interface/stlink-dap.cfg",
+                "target/stm32mp25x.cfg",
+                "${workspaceFolder}/.vscode/m33_debug.cfg"
             ],
+            "svdFile": "${workspaceFolder}/stm32mp25_cm33.svd",
             "overrideRestartCommands": [
                 "monitor halt"
             ]

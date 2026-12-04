@@ -56,3 +56,14 @@ Thumbs.db
 
 # --- 6. 庞大的 SDK 源码树隔离 ---
 AFC7-Distribution-L6.6.48-V1.0.0/
+build/
+build_lib/
+buildBak/
+AFCLinuxApp/build/
+AFCLinuxApp/build_lib/
+AFCLinuxApp/buildBak/
+AFCLinuxApp/build_lib/
+AFCLinuxApp/build/
+
+# --- 参考源码（AFC6/Betaflight 364MB，仅本地查阅，不纳入版本库）---
+RefSrc/

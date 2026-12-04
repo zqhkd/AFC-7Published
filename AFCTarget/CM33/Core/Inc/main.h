@@ -71,8 +71,9 @@ void Error_Handler(void);
 #define SYSTEM_GREEN_LED_GPIO_Port GPIOD
 #define GPO7_Pin GPIO_PIN_1
 #define GPO7_GPIO_Port GPIOB
-#define PWMIn_PPS_Pin GPIO_PIN_14
-#define PWMIn_PPS_GPIO_Port GPIOB
+#define GPS_PPS_IN_Pin GPIO_PIN_14
+#define GPS_PPS_IN_GPIO_Port GPIOB
+#define GPS_PPS_IN_EXTI_IRQn EXTI2_14_IRQn
 #define GPI1_Pin GPIO_PIN_8
 #define GPI1_GPIO_Port GPIOB
 #define SPI4_CS1_Pin GPIO_PIN_13

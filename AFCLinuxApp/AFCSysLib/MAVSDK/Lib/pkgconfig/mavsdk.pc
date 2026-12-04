@@ -1,0 +1,11 @@
+prefix=/home/zqhkd/AFC-7/AFCLinuxApp/AFCSysLib/MAVSDK
+exec_prefix=/home/zqhkd/AFC-7/AFCLinuxApp/AFCSysLib/MAVSDK/bin
+libdir=/home/zqhkd/AFC-7/AFCLinuxApp/AFCSysLib/MAVSDK/lib
+includedir=/home/zqhkd/AFC-7/AFCLinuxApp/AFCSysLib/MAVSDK/include
+
+Name: MAVSDK
+Description: API and library for MAVLink compatible systems written in C++17
+Version: 3.15.0
+Requires.private: libcurl nlohmann_json tinyxml2
+Libs: -L"${libdir}" -lmavsdk
+Cflags: -I"${includedir}" -I"${includedir}/mavsdk"

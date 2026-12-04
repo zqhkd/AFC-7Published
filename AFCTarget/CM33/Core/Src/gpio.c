@@ -64,6 +64,12 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
+   /*Configure GPIO pin : GPS_PPS_IN_Pin */
+  GPIO_InitStruct.Pin = GPS_PPS_IN_Pin;
+  GPIO_InitStruct.Mode = GPIO_EXTI1_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPS_PPS_IN_GPIO_Port, &GPIO_InitStruct); 
+
   /*Configure GPIO pins : GPI1_Pin GPI5_Pin */
   GPIO_InitStruct.Pin = GPI1_Pin|GPI5_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
@@ -136,6 +142,10 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPO0_GPIO_Port, &GPIO_InitStruct);
+
+    /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI2_14_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI2_14_IRQn);
 
 }
 

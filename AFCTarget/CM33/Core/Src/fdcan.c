@@ -124,8 +124,6 @@ void MX_FDCAN2_Init(void)
 
 }
 
-static uint32_t HAL_RCC_FDCAN_CLK_ENABLED=0;
-
 void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
 {
 

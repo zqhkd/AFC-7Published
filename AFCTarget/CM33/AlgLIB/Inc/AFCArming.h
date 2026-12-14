@@ -39,13 +39,13 @@ typedef enum {
 void AfcArmingInit(void);
 
 /* 每拍仲裁（50Hz 运动控制层调用）：
- *   u8NavArmCmd —— QGC 解锁/上锁指令（AFC7_ARMCMD_NONE/ARM/DISARM，来自 SHM 分区5）
- *   bRcArmReq   —— 本机遥控器解锁请求（电平型；RC 源尚未接线，当前恒 false，接线见注）
- *   bRcFailsafe —— 遥控失控标志（true=失控，强制上锁；RC 源尚未接线，当前恒 false）
+ *   u8NavArmCmd  —— QGC 解锁/上锁指令（AFC7_ARMCMD_NONE/ARM/DISARM，来自 SHM 分区5）
+ *   bRcArmReq    —— 本机遥控器解锁请求（电平型；外八字手势，持续期间恒 true）
+ *   bRcDisarmReq —— 本机遥控器上锁请求（电平型；内八字手势，持续期间恒 true）
+ *   bRcFailsafe  —— 遥控失控标志（true=失控，强制上锁，最高优先级）
  * 返回本拍发生的解锁/上锁边沿事件。
- * 【RC 源接线注】bRcArmReq/bRcFailsafe 需 RC_MAP_ARM_SW 配置下发到 M33 + RC 通道读取；
- *   接线时 bRcArmReq 建议取「解锁开关电平」，释放后由 QGC DISARM 或 failsafe 上锁。 */
-EAfcArmEvt AfcArmingUpdate(uint8_t u8NavArmCmd, bool bRcArmReq, bool bRcFailsafe);
+ * 三源仲裁：failsafe 强制上锁 > QGC DISARM / RC 内八字上锁 > QGC ARM 边沿 / RC 外八字解锁。 */
+EAfcArmEvt AfcArmingUpdate(uint8_t u8NavArmCmd, bool bRcArmReq, bool bRcDisarmReq, bool bRcFailsafe);
 
 /* 当前是否已解锁（运行时只读，供运动控制层/速率稳定层/SHM 上行统一读取） */
 bool AfcArmingIsArmed(void);

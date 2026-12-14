@@ -28,6 +28,11 @@ extern const IAfcNavEstimator g_Afc6CfEstimator;
  * 由 AfcMotionCtrlLayerUpdateParam 同步调用；缺省 0.98f） */
 void Afc6CfEstimatorSetGyroTrust(float gyroTrust);
 
+/* CF 专属：地面快速收敛模式（对齐 AFC-6 dcm_fast_ground_gains）。
+ * true=地面态：降低信任度（加计校正权重加大，姿态/高度快速收敛）；
+ * false=正常态：恢复参数 gyroTrust（慢增益抗振动）。上电缺省 true，解锁切 false。 */
+void Afc6CfEstimatorSetFastGround(bool bFast);
+
 #ifdef __cplusplus
 }
 #endif

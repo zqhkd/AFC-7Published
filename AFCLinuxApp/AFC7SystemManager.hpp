@@ -295,6 +295,10 @@ private:
     //   TSHMMotorCfg → 分区1 payload.motorCfg（编号→物理通道+功能角色+协议+脉宽）
     TSHMMotorCfg m_motorCfg{};
 
+    // ---- RC 通道校准 RAM 主拷贝 (QGC 遥控器校准页 RC1~RC8 → SHM 分区1 payload.rcCalib + json) ----
+    //   TRcCalib → 分区1 payload.rcCalib（每通道 MIN/TRIM/MAX/DZ/REVERSED），缺省恒等
+    TRcCalib m_rcCalib{};
+
     // ---- 电机/舵机通用测试 RAM 状态（AFC_TEST_CH/VAL/EN 参数，允许转动门控） ----
     uint8_t m_motorTestCh{1};       // 被测通道（物理通道，1~12）
     float   m_motorTestVal{0.0f};   // 测试值：电机 [0,1] / 舵机 [-1,+1]（浮点）

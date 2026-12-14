@@ -94,6 +94,11 @@ bool AFC7UpdateSysParamsToShm(const T_SHM_SysParams* pParams)
     SharedMemCopy32((volatile void*)&payload.motorCfg,
                     (const volatile void*)&g_pShmBase->sysStatePart.payload.motorCfg,
                     sizeof(payload.motorCfg));
+    /* 保持 RC 通道校准不变（分区1 已扩展含 rcCalib；memset 已清零，须整块读回保留，
+       否则改 SENS_BOARD_ROT/遥控协议会冲掉 QGC 遥控器校准结果） */
+    SharedMemCopy32((volatile void*)&payload.rcCalib,
+                    (const volatile void*)&g_pShmBase->sysStatePart.payload.rcCalib,
+                    sizeof(payload.rcCalib));
 
     volatile void* pPayload = (volatile void*)&g_pShmBase->sysStatePart.payload;
     SHMWriteData(pPayload, &payload, sizeof(payload), ShmMonotonicUs());
@@ -126,6 +131,59 @@ bool AFC7UpdateMotorCfgToShm(const TSHMMotorCfg* pCfg)
 
     /* 更新机架电机配置（编号→物理通道+协议+脉宽） */
     payload.motorCfg = *pCfg;
+    /* 保持 RC 通道校准不变（memset 已清零，须整块读回保留，避免改电机配置冲掉 RC 校准） */
+    SharedMemCopy32((volatile void*)&payload.rcCalib,
+                    (const volatile void*)&g_pShmBase->sysStatePart.payload.rcCalib,
+                    sizeof(payload.rcCalib));
+
+    volatile void* pPayload = (volatile void*)&g_pShmBase->sysStatePart.payload;
+    SHMWriteData(pPayload, &payload, sizeof(payload), ShmMonotonicUs());
+    return true;
+}
+
+// =========================================================================
+// 分区1 RC 通道校准 (A35 → M33)
+//   QGC 遥控器校准页下发 RC1~RC8 MIN/TRIM/MAX/DZ/REVERSED，经 PARAM_SET 更新 RAM 主拷贝，
+//   再由 AFC7UpdateRcCalibToShm 回写分区1 payload.rcCalib；M33 侧 RcCalibrateUs 逐通道应用。
+//   缺省恒等（min=1000/trim=1500/max=2000/dz=0/rev=0），未校准时行为与旧版一致。
+// =========================================================================
+void AFC7InitRcCalibDefaults(TRcCalib* pCalib)
+{
+    if (pCalib == NULL) {
+        return;
+    }
+    memset(pCalib, 0, sizeof(*pCalib));
+    for (uint8_t i = 0; i < 8U; i++) {
+        pCalib->ch[i].u16MinUs   = 1000U;
+        pCalib->ch[i].u16TrimUs  = 1500U;
+        pCalib->ch[i].u16MaxUs   = 2000U;
+        pCalib->ch[i].u16DzUs    = 0U;
+        pCalib->ch[i].u8Reversed = 0U;
+    }
+}
+
+bool AFC7UpdateRcCalibToShm(const TRcCalib* pCalib)
+{
+    if (!g_pShmBase || !pCalib) {
+        return false;
+    }
+
+    TSHMSysStatePayload payload;
+    memset(&payload, 0, sizeof(payload));
+
+    /* 保持 sysState / sysParams / motorCfg 不变 */
+    payload.sysState.systemRunMode  = g_pShmBase->sysStatePart.payload.sysState.systemRunMode;
+    payload.sysState.isA35Ready     = g_pShmBase->sysStatePart.payload.sysState.isA35Ready;
+    payload.sysState.globalBootTick = g_pShmBase->sysStatePart.payload.sysState.globalBootTick;
+    SharedMemCopy32((volatile void*)&payload.sysParams,
+                    (const volatile void*)&g_pShmBase->sysStatePart.payload.sysParams,
+                    sizeof(payload.sysParams));
+    SharedMemCopy32((volatile void*)&payload.motorCfg,
+                    (const volatile void*)&g_pShmBase->sysStatePart.payload.motorCfg,
+                    sizeof(payload.motorCfg));
+
+    /* 更新 RC 通道校准（rcCalib 位于 payload 内 8 字节对齐，直接赋值安全） */
+    payload.rcCalib = *pCalib;
 
     volatile void* pPayload = (volatile void*)&g_pShmBase->sysStatePart.payload;
     SHMWriteData(pPayload, &payload, sizeof(payload), ShmMonotonicUs());

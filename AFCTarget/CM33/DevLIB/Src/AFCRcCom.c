@@ -25,6 +25,7 @@
 #include "AFCRcCom.h"
 #include "AFCSensSampRingBuff.h"   /* AFCSensorRingBuff_SetRcData */
 #include "AFC7BoardConfig.h"       /* g_u8RcProtocol (SHM 分区1 下发缓存) + AFC7_RCIN_HW_INVERTER (板级反相器) */
+#include "AFCSHMComm.h"            /* AFC_DcacheInvalidateRange（DMA 缓冲读前失效） */
 #include "usart.h"                  /* SBusCom (huart3) */
 #include <string.h>
 
@@ -73,6 +74,7 @@ volatile uint16_t g_rcFrameCnt = 0;
 volatile uint8_t  g_RcDbgRaw[64];
 volatile uint16_t g_RcDbgRawLen = 0;
 volatile uint16_t g_rcChUs[16];
+volatile bool     g_bRcFailsafe = false;   /* 最近一帧失控标志（RcCommit 更新） */
 
 /* =========================================================================
  * 载荷位域结构（严格对齐 Betaflight，packed 保证 wire-format 一致）
@@ -184,6 +186,7 @@ static void RcCommit(const uint16_t us[16], uint8_t rssi, uint8_t failsafe)
     for (uint8_t i = 0; i < 16; i++) {
         g_rcChUs[i] = us[i];   /* 诊断观察 */
     }
+    g_bRcFailsafe = (failsafe != 0U);   /* M33 本机消费（解锁仲裁） */
     g_rcFrameCnt++;
 }
 
@@ -397,6 +400,9 @@ static void RcParseReceived(uint32_t len)
     if (len == 0U) {
         return;
     }
+
+    /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
+    AFC_DcacheInvalidateRange((uint32_t)s_abRcRxBuf, (uint32_t)s_abRcRxBuf + RCCOM_MAX_RX_SIZE);
 
     g_rcByteCnt += len;
 

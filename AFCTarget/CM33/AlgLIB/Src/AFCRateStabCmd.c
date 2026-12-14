@@ -16,11 +16,12 @@ static volatile TAfcRateStabCmd s_innerLoopCmd = {
     .rateSpDegS    = { 0.0f, 0.0f, 0.0f },
     .thrustSpNorm  = 0.0f,
     .bArmedEnable  = false,
-    .bLandComplete = true
+    .bLandComplete = true,
+    .bMotorSafe    = false   /* 上电缺省断电，最安全 */
 };
 
 void AfcRateStabCmdSet(const float rateSpDegS[3], float thrustSpNorm,
-                        bool bArmedEnable, bool bLandComplete)
+                        bool bArmedEnable, bool bLandComplete, bool bMotorSafe)
 {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -30,6 +31,7 @@ void AfcRateStabCmdSet(const float rateSpDegS[3], float thrustSpNorm,
     s_innerLoopCmd.thrustSpNorm  = thrustSpNorm;
     s_innerLoopCmd.bArmedEnable  = bArmedEnable;
     s_innerLoopCmd.bLandComplete = bLandComplete;
+    s_innerLoopCmd.bMotorSafe    = bMotorSafe;
     __set_PRIMASK(primask);
 }
 
@@ -45,4 +47,5 @@ void AfcRateStabCmdGet(TAfcRateStabCmd *out)
     out->thrustSpNorm  = s_innerLoopCmd.thrustSpNorm;
     out->bArmedEnable  = s_innerLoopCmd.bArmedEnable;
     out->bLandComplete = s_innerLoopCmd.bLandComplete;
+    out->bMotorSafe    = s_innerLoopCmd.bMotorSafe;
 }

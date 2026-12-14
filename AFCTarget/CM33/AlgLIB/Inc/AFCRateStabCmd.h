@@ -27,17 +27,19 @@ extern "C" {
  *   rateSpDegS[3] = 期望机体角速度 [Roll, Pitch, Yaw]，单位：deg/s (°/s)
  *   thrustSpNorm  = 基准总推力，归一化范围：[0.0f, 1.0f]
  *   bArmedEnable  = 解锁使能标志 (true: 已解锁; false: 未解锁上锁态)
- *   bLandComplete = 着陆完成标志 (true: 地面怠速态; false: 空中闭环态) */
+ *   bLandComplete = 着陆完成标志 (true: 地面怠速态; false: 空中闭环态)
+ *   bMotorSafe    = 电机安控开关 (true: 电调上电; false: 电调断电，硬切断，最高优先) */
 typedef struct {
     float rateSpDegS[3];
     float thrustSpNorm;
     bool  bArmedEnable;
     bool  bLandComplete;
+    bool  bMotorSafe;
 } TAfcRateStabCmd;
 
 /* 写接口：仅由 M33 FreeRTOS 运动控制层任务调用（内部关中断保护） */
 void AfcRateStabCmdSet(const float rateSpDegS[3], float thrustSpNorm,
-                        bool bArmedEnable, bool bLandComplete);
+                        bool bArmedEnable, bool bLandComplete, bool bMotorSafe);
 
 /* 读接口：仅由 M33 TIM12 2kHz 极速中断调用（只读不写，零阻塞） */
 void AfcRateStabCmdGet(TAfcRateStabCmd *out);

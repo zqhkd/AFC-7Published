@@ -18,7 +18,7 @@ void AfcArmingInit(void)
     s_prevNavArmCmd = AFC7_ARMCMD_NONE;
 }
 
-EAfcArmEvt AfcArmingUpdate(uint8_t u8NavArmCmd, bool bRcArmReq, bool bRcFailsafe)
+EAfcArmEvt AfcArmingUpdate(uint8_t u8NavArmCmd, bool bRcArmReq, bool bRcDisarmReq, bool bRcFailsafe)
 {
     EAfcArmEvt evt = AFC_ARM_EVT_NONE;
 
@@ -32,14 +32,14 @@ EAfcArmEvt AfcArmingUpdate(uint8_t u8NavArmCmd, bool bRcArmReq, bool bRcFailsafe
         return evt;
     }
 
-    /* 2. QGC 上锁：无条件立即生效（电平语义，连续 DISARM 也保持上锁） */
-    if (u8NavArmCmd == AFC7_ARMCMD_DISARM) {
+    /* 2. 上锁：QGC DISARM（电平）或 本机遥控器内八字手势（电平），无条件立即生效 */
+    if (u8NavArmCmd == AFC7_ARMCMD_DISARM || bRcDisarmReq) {
         if (s_bArmed) {
             s_bArmed = false;
             evt = AFC_ARM_EVT_DISARMED;
         }
     }
-    /* 3. 解锁：QGC ARM 边沿 或 本机遥控器解锁请求（电平，预留源） */
+    /* 3. 解锁：QGC ARM 边沿 或 本机遥控器外八字手势（电平） */
     else if ((u8NavArmCmd == AFC7_ARMCMD_ARM && s_prevNavArmCmd != AFC7_ARMCMD_ARM) || bRcArmReq) {
         if (!s_bArmed) {
             s_bArmed = true;

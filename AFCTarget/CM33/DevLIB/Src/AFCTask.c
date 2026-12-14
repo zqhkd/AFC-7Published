@@ -27,6 +27,7 @@
 #include "M33RingBuff.h"
 #include "AFCSensSampRingBuff.h"
 #include "AFCGpsCom.h"      /* GpsService (上电自动配置 + 超时检测，10Hz 任务上下文) */
+#include "AFCRcCom.h"       /* g_rcChUs / g_bRcFailsafe —— 遥控通道与失控标志，供运动控制层消费 */
 #include "ACGCommonAPI.h"
 #include "ICM42688.h"
 #include "ICM20602.h"
@@ -144,13 +145,6 @@ void pushFastStateToA35SharedRam(uint64_t time_us) {
 
     UpdateM33StatusToShm(&navData);
 }
-
-void pushHealthDataToA35Queue(uint64_t time_us)    { (void)time_us; }
-void readA35FcsCommands(void) { }
-
-/* vReadSimDataPacket 已删除：旧仿真注入总线 TSimSens 类型未定义且无任何调用方 */
-
-void IPC_Notify_A35_Flight_Start_Event(void) { } 
 
 // 补齐初始化所缺少的本地变量标记（非全局总线变量）
 bool g_bUsedOfA35UAVPara = false;
@@ -322,6 +316,16 @@ static inline uint32_t MemsProcessImuDownSample(M33RingBuff_t *pRingBuff, TImuDa
 /* 全局降采样 IMU 结构体，供算法线程安全读取 */
 TImuData g_DownsampledImu = {0};
 
+/* ===================== SensCap 停摆观测（常开水位，非测试桩） =====================
+ * 根因修复验证用：SPSC 竞争曾致 SensCap 任务间歇停摆（仅 2kHz 惯组正常，DPS310/IST8310/
+ * GPS 全停）。相邻两次 SensCap 调度的间隔正常应 ≈1~2ms；若停摆，间隔会突增。
+ * GDB/OpenOCD 直读：g_sensCapMaxGapUs 应恒 ≈2~3ms、g_sensCapStallCnt 应恒 0。
+ * 阈值 10ms：正常 1ms 基拍 + 2kHz 中断抢占的抖动远达不到，>10ms 必为真停摆。 */
+#define SENS_CAP_STALL_GAP_US   10000U
+volatile uint32_t g_sensCapMaxGapUs = 0;   /* 相邻两次 SensCap 调度间隔峰值 (us) */
+volatile uint32_t g_sensCapStallCnt = 0;   /* 间隔 >10ms 的停摆次数（应恒 0） */
+static uint64_t s_lastSensCapUs = 0;
+
 /* 前向声明：IPC 动作指令消费 (定义于本文件后部，读分区9 actionReq) */
 static void ProcessIpcActionReq(void);
 
@@ -337,6 +341,18 @@ void Task_AFCSensorCaptureEngine(void *argument)
         u32CurrentTick++;
 
         uint64_t u64QueryUs = GetM33StampTimeUs(); /* 保留：GetM33StampTimeUs() 有刷新时基的副作用 */
+
+        /* 停摆观测：相邻两次调度间隔峰值 + 超阈值计数（根因修复后的长跑验证依据） */
+        {
+            uint64_t gapUs = u64QueryUs - s_lastSensCapUs;
+            s_lastSensCapUs = u64QueryUs;
+            if (gapUs > g_sensCapMaxGapUs) {
+                g_sensCapMaxGapUs = (uint32_t)gapUs;
+            }
+            if (gapUs > SENS_CAP_STALL_GAP_US) {
+                g_sensCapStallCnt++;
+            }
+        }
 
         /* 推进标校飞行阶段状态机 (STANDBY → ARMING 高频采陀螺零偏 → ARMED 放行解锁)。
          * 关中断保护：内部 ResetGyro 的 memset 会与 2kHz 中断对 gyroCalib 的读写竞争。 */
@@ -384,19 +400,17 @@ void Task_AFCSensorCaptureEngine(void *argument)
         if ((u32CurrentTick % 100U) == 0U) {
             ProcessIpcActionReq();
             motorReloadFromShmIfNeeded();   /* 冷上电 A35 晚于 M33 写分区1 电机配置：首次读到后补初始化 */
+            AFCNavAdapterPushGps();   /* GPS 速度/位置量测 → 路由（10Hz；SPSC 已修，不再停摆） */
         }
-        // if ((u32CurrentTick % 100U) == 0U) {
-        //     AFCNavAdapterPushGps();   /* ★首飞暂禁用：GPS 速度/位置融合路由，会导致 SensCap 任务停摆，待修（见设计报告） */
-        // }
 
-        /* 磁力计 IST8310：50Hz 周期读取 (1ms 基拍 % 20 = 20ms，对齐 s_auPeriodFactor=20)。
+        /* 磁力计 IST8310：50Hz 周期读取 (1ms 基拍 % 20 = 20ms)。
          * 独立驱动自推 SHM 分区3 sensPart.sIST8310，无需经 ReadAndPush 包装。 */
         if ((u32CurrentTick % 20U) == 0U) {
             (void)IST8310_ReadData();
             AFCNavAdapterPushMag();   /* 50Hz 磁力计量测 → 路由 */
         }
 
-        /* 气压计 DPS310：20Hz 周期读取 (1ms 基拍 % 50 = 50ms，对齐 DPS310_SAMPLE_PERIOD_MS=50)。
+        /* 气压计 DPS310：20Hz 周期读取 (1ms 基拍 % 50 = 50ms)。
          * 与 ICM20602 共用 SPI4，驱动内部读数据期间关中断 + 片选互斥，与 2kHz 速率稳定层无冲突。 */
         if ((u32CurrentTick % 50U) == 25U) { // DPS310 改成 (u32CurrentTick % 50U) == 25U。这样 DPS310 落在 tick 25/75/125…，与 IST8310 的 20 倍数永不相交（25 mod 20 = 5，50 mod 20 = 10，永不为 0），彻底错开。
             (void)DPS310_ReadData();
@@ -425,6 +439,45 @@ static void ReloadCtrlParamFromShm(bool bArmed);
 static void ReloadSysParamsFromShm(void);
 /* 启动期把控制参数描述表写入 SHM 分区12（定义于 AlgLIB/Src/AFCControlParamDesc.c） */
 extern void AfcCtrlParamDescWriteToShm(void);
+
+/* RC 通道校准缺省 = 恒等（min=1000/trim=1500/max=2000/dz=0/rev=0），未校准时行为与旧版一致。 */
+static TRcCalib s_rcCalib;
+static void RcCalibSetDefaults(TRcCalib *pCalib)
+{
+    for (uint8_t i = 0; i < 8; i++) {
+        pCalib->ch[i].u16MinUs   = AFC7_RC_MIN_US;   /* 1000 */
+        pCalib->ch[i].u16TrimUs  = AFC7_RC_MID_US;   /* 1500 */
+        pCalib->ch[i].u16MaxUs   = AFC7_RC_MAX_US;   /* 2000 */
+        pCalib->ch[i].u16DzUs    = 0U;
+        pCalib->ch[i].u8Reversed = 0U;
+        pCalib->ch[i].u8Reserved[0] = pCalib->ch[i].u8Reserved[1] = pCalib->ch[i].u8Reserved[2] = 0U;
+    }
+}
+
+/* 原始 us → canonical us（1000~2000，中位 1500）。应用顺序：反向 → 死区 → 行程映射。 */
+static uint16_t RcCalibrateUs(const TRcChCalib *c, uint16_t rawUs)
+{
+    uint16_t us = rawUs;
+    /* 1. 反向 */
+    if (c->u8Reversed) {
+        us = (uint16_t)((int32_t)c->u16MinUs + (int32_t)c->u16MaxUs - (int32_t)rawUs);
+    }
+    /* 2. 死区（中位附近） */
+    int32_t v = (int32_t)us - (int32_t)c->u16TrimUs;
+    if (v > (int32_t)c->u16DzUs)          v -= (int32_t)c->u16DzUs;
+    else if (v < -(int32_t)c->u16DzUs)    v += (int32_t)c->u16DzUs;
+    else                                  v = 0;
+    /* 3. 行程映射到 [-1,1] */
+    float n;
+    int32_t spanHi = (int32_t)c->u16MaxUs - (int32_t)c->u16TrimUs;
+    int32_t spanLo = (int32_t)c->u16TrimUs - (int32_t)c->u16MinUs;
+    if (v >= 0) n = (spanHi > 0) ? (float)v / (float)spanHi : 0.0f;
+    else        n = (spanLo > 0) ? (float)v / (float)spanLo : 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    if (n < -1.0f) n = -1.0f;
+    /* 4. 映射回 canonical us：1500 + n*500 */
+    return (uint16_t)((int32_t)AFC7_RC_MID_US + (int32_t)(n * 500.0f));
+}
 
 void Task_AFCSimulinkModelScheduler(void *argument)
 {
@@ -476,12 +529,16 @@ void Task_AFCSimulinkModelScheduler(void *argument)
         /* 4. 执行估计器（姿态 CF @250Hz + 高度 CF 随气压量测到达率）→ 统一导航状态 */
         g_Afc6CfEstimator.step(nowUs, &navState);
 
-        /* 5. 250Hz 快环：姿态环（只消费 navState）→ rateSpDegS（经 AFCRateStabCmd 原子下发） */
-        AfcMotionCtrlLayerStepFast(&navState);
+        /* 5. 250Hz 快环：姿态环（消费 navState + 本机 RC 通道）→ rateSpDegS（经 AFCRateStabCmd 原子下发） */
+        uint16_t rcChUs[16];
+        for (uint8_t i = 0; i < 8; i++)  { rcChUs[i] = RcCalibrateUs(&s_rcCalib.ch[i], g_rcChUs[i]); }  /* CH1~8 经通道校准 */
+        for (uint8_t i = 8; i < 16; i++) { rcChUs[i] = g_rcChUs[i]; }                                    /* CH9~16 直通 */
+        AfcMotionCtrlLayerStepFast(&navState, rcChUs);
 
-        /* 6. 50Hz 慢环：位置/速度/定高环 + 状态机（只消费 navState + 原始比力） */
+        /* 6. 50Hz 慢环：位置/速度/定高环 + 状态机（消费 navState + 原始比力 + RC 通道/失控） */
         if (isSlow) {
-            AfcMotionCtrlLayerStepSlow(&navState, &g_LocalNavCmd, &g_DownsampledImu, 0.02f);
+            AfcMotionCtrlLayerStepSlow(&navState, &g_LocalNavCmd, &g_DownsampledImu, rcChUs,
+                                       g_bRcFailsafe, 0.02f);
 
             /* 运动控制层态势与飞行状态上行 SHM 分区2（QGC 姿态球/高度 + A35 智能算法输入） */
             pushFastStateToA35SharedRam(g_sRealTimeCount.fcsM33Time_us);
@@ -499,7 +556,7 @@ A35 侧 afc7Config.json 是唯一真源，经分区1 下发；M33 仅一次性�
 static void ReloadSysParamsFromShm(void)
 {
     TEnvelopeHeader     hdr;
-    TSHMSysStatePayload payload;   /* 须整读载荷：分区1 载荷 = sysState(12B) + sysParams(12B) + motorCfg(104B) = 128B */
+    TSHMSysStatePayload payload;   /* 分区1 载荷 = sysState(12B) + sysParams(12B) + motorCfg(152B) + rcCalib(96B) = 272B */
 
     if (!SHMReadData(&hdr, &payload,
                      (volatile void *)&gp_AFC7ShmMap->sysStatePart.payload,
@@ -517,6 +574,13 @@ static void ReloadSysParamsFromShm(void)
     uint8_t proto = payload.sysParams.u8RcProtocol;
     if ((proto >= AFC7_RC_PROTO_SBUS) && (proto <= AFC7_RC_PROTO_FPORT)) {
         g_u8RcProtocol = proto;
+    }
+
+    /* RC 通道校准：QGC 遥控器校准页下发。全 0（旧版 A35 未下发）回退恒等缺省。 */
+    if (payload.rcCalib.ch[0].u16TrimUs != 0U && payload.rcCalib.ch[0].u16MaxUs != 0U) {
+        s_rcCalib = payload.rcCalib;
+    } else {
+        RcCalibSetDefaults(&s_rcCalib);
     }
 
     // g_u8BoardToBodyRotation = AFC7_ROTATION_YAW_90; /* 临时调试：强制 NONE，避免板→体安装旋转未下发导致的姿态角错误 */
@@ -689,6 +753,8 @@ static void ReloadCtrlParamFromShm(bool bArmed)
 void MainLoopTask(void *argument)
 {
     (void)argument;
+
+    RcCalibSetDefaults(&s_rcCalib);   /* RC 校准缺省恒等，分区1 有效校准则覆盖 */
 
     /* 启动期把控制参数描述表（名字→偏移/默认，MBD 工具链生成）写入 SHM 分区12，
      * 供 A35 启动读取后按偏移寻址分区7 字节缓冲，实现 A35 与控制结构体彻底解耦。

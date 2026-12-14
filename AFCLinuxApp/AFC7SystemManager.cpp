@@ -574,6 +574,8 @@ bool AFC7SystemManager::Init() {
         SyncSysParamsToShm();
         // 以载入的机架电机配置覆盖 SHM 分区1 (AFC7SharedMemMap_Init 已写缺省 QuadX)
         SyncMotorCfgToShm();
+        // 以载入的 RC 通道校准覆盖 SHM 分区1 (缺省恒等)
+        AFC7UpdateRcCalibToShm(&m_rcCalib);
         // 卫星星空图上报：地面测试配置使能时，经分区9 IPC 下发 M33 使能 NAV-SAT 逐星上行
         if (m_gpsSatReport) {
             SendGpsSatReport(true);
@@ -773,6 +775,23 @@ void AFC7SystemManager::InitVirtualParams() {
             m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_motorCfg.motor[i].u16FreqHz));
         }
     }
+    // RC 通道校准参数（QGC 遥控器校准页 RC1~RC8 MIN/TRIM/MAX/DZ/REVERSED，缺省恒等）
+    {
+        char nm[24];
+        for (uint8_t ch = 1; ch <= 8; ++ch) {
+            snprintf(nm, sizeof(nm), "RC%u_MIN", ch);
+            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MinUs));
+            snprintf(nm, sizeof(nm), "RC%u_TRIM", ch);
+            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16TrimUs));
+            snprintf(nm, sizeof(nm), "RC%u_MAX", ch);
+            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MaxUs));
+            snprintf(nm, sizeof(nm), "RC%u_DZ", ch);
+            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16DzUs));
+            snprintf(nm, sizeof(nm), "RC%u_REVERSED", ch);
+            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed));
+        }
+    }
+
     // 电机/舵机通用测试参数（12 通道逐路测试 + 「允许转动」门控）
     m_paramServer->provide_param_int("AFC_TEST_CH",  1);       // 被测通道 (1~12)
     m_paramServer->provide_param_float("AFC_TEST_VAL", 0.0f); // 值（浮点）：电机[0,1] / 舵机[-1,+1]
@@ -942,6 +961,26 @@ static bool ParseMotorChParamName(const std::string& name, int& chIdx, int& fiel
     return true;
 }
 
+// 解析 "RC{ch}_{MIN|TRIM|MAX|DZ|REVERSED}" → 通道索引(0-based, CH1~CH8) + 字段类型；非法返回 false
+// field: 0=MIN 1=TRIM 2=MAX 3=DZ 4=REVERSED（QGC 遥控器校准页标准命名）
+static bool ParseRcCalibParamName(const std::string& name, int& chIdx, int& field) {
+    if (name.size() < 4 || name[0] != 'R' || name[1] != 'C') return false;
+    const char* p = name.c_str() + 2;
+    int ch = atoi(p);
+    if (ch < 1 || ch > 8) return false;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (*p != '_') return false;
+    ++p;
+    if      (strcmp(p, "MIN")      == 0) field = 0;
+    else if (strcmp(p, "TRIM")     == 0) field = 1;
+    else if (strcmp(p, "MAX")      == 0) field = 2;
+    else if (strcmp(p, "DZ")       == 0) field = 3;
+    else if (strcmp(p, "REVERSED") == 0) field = 4;
+    else return false;
+    chIdx = ch - 1;
+    return true;
+}
+
 bool AFC7SystemManager::OnUavConfigParamChanged(const mavsdk::ParamServer::IntParam& param) {
     int32_t v = param.value;
 
@@ -1042,6 +1081,22 @@ bool AFC7SystemManager::OnUavConfigParamChanged(const mavsdk::ParamServer::IntPa
         fprintf(stderr, "[CFG] PARAM_SET AFC_RC_TEST_CH=%d\n", m_rcTestCh);
         return true;
     } else {
+        // RC 通道校准参数 RC{ch}_{MIN|TRIM|MAX|DZ|REVERSED}（QGC 遥控器校准页下发）
+        int rcChIdx = -1, rcField = -1;
+        if (ParseRcCalibParamName(param.name, rcChIdx, rcField)) {
+            switch (rcField) {
+                case 0: m_rcCalib.ch[rcChIdx].u16MinUs   = static_cast<uint16_t>(v < 0 ? 0 : v); break;
+                case 1: m_rcCalib.ch[rcChIdx].u16TrimUs  = static_cast<uint16_t>(v < 0 ? 0 : v); break;
+                case 2: m_rcCalib.ch[rcChIdx].u16MaxUs   = static_cast<uint16_t>(v < 0 ? 0 : v); break;
+                case 3: m_rcCalib.ch[rcChIdx].u16DzUs    = static_cast<uint16_t>(v < 0 ? 0 : v); break;
+                case 4: m_rcCalib.ch[rcChIdx].u8Reversed = (v != 0) ? 1U : 0U; break;
+                default: return false;
+            }
+            AFC7UpdateRcCalibToShm(&m_rcCalib);
+            SaveUavConfig();
+            return true;
+        }
+
         // 机架电机/舵机配置参数 AFC_CH{n}_{FUNC|PROTO|MIN|MAX|FREQ}
         int chIdx = -1, field = -1;
         if (ParseMotorChParamName(param.name, chIdx, field)) {
@@ -1321,6 +1376,7 @@ bool AFC7SystemManager::LoadUavConfig() {
     /* 先用缺省机架配置初始化 RAM 主拷贝（u8MotorCount 恒为 12、physCh=通道号、M1~M4/S1~S4），
      * 再以 JSON 逐字段覆盖。保证即使 JSON 缺失/为空，SaveUavConfig 也能写回完整 12 路配置。 */
     AFC7InitMotorCfgDefaults(&m_motorCfg);
+    AFC7InitRcCalibDefaults(&m_rcCalib);   /* RC 校准缺省恒等 */
 
     std::ifstream f(kUavConfigPath, std::ios::binary);
     if (!f.is_open()) {
@@ -1427,6 +1483,32 @@ bool AFC7SystemManager::LoadUavConfig() {
         }
         /* u8MotorCount 恒为 12（板级固定 12 路 PWM），已由 AFC7InitMotorCfgDefaults 置位，此处不再随 JSON 数组长度改写 */
     }
+
+    // RC 通道校准 (数组，JSON schema: [{"minUs","trimUs","maxUs","dzUs","reversed"}, ...] CH1~CH8)
+    if (j.contains("rcCalib") && j["rcCalib"].is_array()) {
+        const auto& arr = j["rcCalib"];
+        size_t n = arr.size();
+        if (n > 8) n = 8;
+        for (size_t i = 0; i < n; i++) {
+            const auto& e = arr[i];
+            if (!e.is_object()) continue;
+            if (e.contains("minUs") && e["minUs"].is_number_integer()) {
+                m_rcCalib.ch[i].u16MinUs = static_cast<uint16_t>(e["minUs"].get<int32_t>());
+            }
+            if (e.contains("trimUs") && e["trimUs"].is_number_integer()) {
+                m_rcCalib.ch[i].u16TrimUs = static_cast<uint16_t>(e["trimUs"].get<int32_t>());
+            }
+            if (e.contains("maxUs") && e["maxUs"].is_number_integer()) {
+                m_rcCalib.ch[i].u16MaxUs = static_cast<uint16_t>(e["maxUs"].get<int32_t>());
+            }
+            if (e.contains("dzUs") && e["dzUs"].is_number_integer()) {
+                m_rcCalib.ch[i].u16DzUs = static_cast<uint16_t>(e["dzUs"].get<int32_t>());
+            }
+            if (e.contains("reversed") && e["reversed"].is_number_integer()) {
+                m_rcCalib.ch[i].u8Reversed = (e["reversed"].get<int32_t>() != 0) ? 1U : 0U;
+            }
+        }
+    }
     return true;
 }
 
@@ -1449,6 +1531,17 @@ bool AFC7SystemManager::SaveUavConfig() {
         });
     }
 
+    nlohmann::json rcCalibArr = nlohmann::json::array();
+    for (uint8_t i = 0; i < 8; i++) {
+        rcCalibArr.push_back({
+            {"minUs",    static_cast<int>(m_rcCalib.ch[i].u16MinUs)},
+            {"trimUs",   static_cast<int>(m_rcCalib.ch[i].u16TrimUs)},
+            {"maxUs",    static_cast<int>(m_rcCalib.ch[i].u16MaxUs)},
+            {"dzUs",     static_cast<int>(m_rcCalib.ch[i].u16DzUs)},
+            {"reversed", static_cast<int>(m_rcCalib.ch[i].u8Reversed)},
+        });
+    }
+
     nlohmann::json j = {
         {"SENS_BOARD_ROT", static_cast<int>(m_boardRot)},
         {"rcProtocol",     static_cast<int>(m_rcProtocol)},
@@ -1459,6 +1552,7 @@ bool AFC7SystemManager::SaveUavConfig() {
         {"optFlowReport",  m_optFlowReport},
         {"motorCount",     static_cast<int>(m_motorCfg.u8MotorCount)},
         {"motor",          motorArr},
+        {"rcCalib",        rcCalibArr},
     };
 
     std::ofstream f(kUavConfigPath, std::ios::trunc);
@@ -2427,6 +2521,7 @@ void AFC7SystemManager::OnArmDisarm(mavsdk::ActionServer::Result result,
     TNavControlCmdStru cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.u64TimeSampleUs = nowUs;                                      // 广义时标
+    cmd.u8FlyCtrlMode   = AFC7_FLYMODE_NONE;                          // 只发解锁/上锁，不覆盖 RC 开关（NONE=不覆盖）
     cmd.u8ArmCmd        = isArm ? AFC7_ARMCMD_ARM : AFC7_ARMCMD_DISARM;
     cmd.u32CmdSeq       = m_actionSeq.fetch_add(1, std::memory_order_relaxed) + 1;
 

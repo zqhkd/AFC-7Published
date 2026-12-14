@@ -29,16 +29,11 @@ uint32_t g_iMinSamplePeriod = 1000U;
 
 volatile ESystemRunMode g_eCurrentRunMode = RUN_MODE_FLIGHT;
 
-/* ---- 各传感器相对基准周期的整数倍率因子 ---- */
-static const uint16_t s_auPeriodFactor[SENSOR_TYPE_COUNT] = {
-    [SENSOR_IMU_ICM42688] = 1,
-    [SENSOR_IMU_ICM20602] = 1,
-    [SENSOR_BARO_DPS310]  = 10,
-    [SENSOR_MAG_IST8310]  = 20,
-    [SENSOR_GPS]          = 100,
-    [SENSOR_AIRSPEED]     = 50,
-    [SENSOR_RC_SBUS]      = 20,
-};
+/* ---- 慢速传感器上行周期（1ms 基拍整数倍，单位 ms）----
+ * 仅 GPS 与 RC_SBUS 仍走 ReadAndPush 周期上行；IMU/磁力计/气压计/空速计已迁移独立
+ * 驱动、不经本表（磁力计 50Hz、气压计 20Hz 等分频直接在 AFCTask.c 内按 tick 取模）。 */
+#define SENSOR_GPS_UPLOAD_PERIOD_MS       100U   /* GPS 10Hz 上行 */
+#define SENSOR_RC_SBUS_UPLOAD_PERIOD_MS    20U   /* RC 50Hz 上行 */
 
 /* ---- 传感器通道配置 ---- */
 typedef struct {
@@ -146,7 +141,7 @@ void FemtMesGPS_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
 {
     if (!g_bUsedOfGps) return;   /* GPS 未使能 (initGps 未调用)：不上行零帧 */
 
-    if ((u32CurrentTick % s_auPeriodFactor[SENSOR_GPS]) != 0) return;
+    if ((u32CurrentTick % SENSOR_GPS_UPLOAD_PERIOD_MS) != 0) return;
 
     TGpsData gps;
     __disable_irq();
@@ -159,7 +154,7 @@ void FemtMesGPS_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
 
 void SBusRC_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
 {
-    if ((u32CurrentTick % s_auPeriodFactor[SENSOR_RC_SBUS]) != 0) return;
+    if ((u32CurrentTick % SENSOR_RC_SBUS_UPLOAD_PERIOD_MS) != 0) return;
 
     TRcData rc;
     __disable_irq();

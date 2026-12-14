@@ -35,6 +35,7 @@ extern volatile uint16_t g_rcFrameCnt;    /* 有效帧累计 */
 extern volatile uint8_t  g_RcDbgRaw[64];  /* 最近一帧原始字节 */
 extern volatile uint16_t g_RcDbgRawLen;   /* 最近一帧字节数 */
 extern volatile uint16_t g_rcChUs[16];    /* 最近一帧 16 通道 us 值 */
+extern volatile bool     g_bRcFailsafe;   /* 最近一帧失控/信号丢失标志 (SBUS flags bit2/bit3) */
 
 /* =========================================================================
  * 三大公开接口 (对齐 AFCGpsCom.c 的 initGps/ProGpsComRcvIRQ 范式)

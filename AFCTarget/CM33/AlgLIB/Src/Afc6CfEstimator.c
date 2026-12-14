@@ -36,6 +36,8 @@
 
 /* ============================ 内部状态 ============================ */
 static float s_gyroTrust = 0.98f;          /* 互补滤波信任度（缺省 0.98，与运动控制层参数同步） */
+static bool  s_bFastGround = true;         /* 地面快速收敛模式（对齐 AFC-6 dcm_fast_ground_gains，上电缺省 true） */
+#define AFC6_CF_FAST_GROUND_GYRO_TRUST  0.5f   /* 地面快速模式下的有效信任度（加计校正权重加大） */
 
 static TNavImuPacket s_imu;                /* 最新 IMU 包（姿态 CF 数据源 + 高度 CF 的加速度源） */
 static bool   s_hasImu    = false;
@@ -128,6 +130,7 @@ static float MagTiltCompensatedHeading(const float mag[3], float roll, float pit
 static void CfInit(void)
 {
     s_gyroTrust = 0.98f;
+    s_bFastGround = true;   /* 上电进入地面快速收敛模式 */
     memset(&s_imu, 0, sizeof(s_imu));
     s_hasImu    = false;
     s_lastImuUs = 0U;
@@ -224,7 +227,7 @@ static bool CfPushMeas(const TNavMeasPacket *pMeas)
         float baroVel = (baroAltM - s_prevBaroAltM) / dt;
         s_prevBaroAltM = baroAltM;
 
-        float k = s_gyroTrust;
+        float k = s_bFastGround ? AFC6_CF_FAST_GROUND_GYRO_TRUST : s_gyroTrust;
         s_velZMps = k * (s_velZMps + accZUp * dt) + (1.0f - k) * baroVel;
         s_altM   += s_velZMps * dt;
         s_altM   += (baroAltM - s_altM) * 0.05f;   /* 缓慢拉回气压绝对高度，消除积分漂移 */
@@ -296,7 +299,7 @@ static void CfStep(uint64_t nowUs, TNavStateBus *pOutState)
     float accPitchRad = atan2f( ax, sqrtf(ay * ay + az * az));
 
     /* 陀螺积分 + 加速度计互补 */
-    float k = s_gyroTrust;
+    float k = s_bFastGround ? AFC6_CF_FAST_GROUND_GYRO_TRUST : s_gyroTrust;
     s_rollRad  = k * (s_rollRad  + gx * dt) + (1.0f - k) * accRollRad;
     s_pitchRad = k * (s_pitchRad + gy * dt) + (1.0f - k) * accPitchRad;
     /* 航向：陀螺积分 + 磁力计倾斜补偿互补（模长门控 + 新鲜度门控，异常退回纯陀螺） */
@@ -418,4 +421,10 @@ void Afc6CfEstimatorSetGyroTrust(float gyroTrust)
     if (gyroTrust > 0.0f && gyroTrust <= 1.0f) {
         s_gyroTrust = gyroTrust;
     }
+}
+
+/* CF 专属：地面快速收敛模式（对齐 AFC-6 dcm_fast_ground_gains） */
+void Afc6CfEstimatorSetFastGround(bool bFast)
+{
+    s_bFastGround = bFast;
 }

@@ -203,6 +203,9 @@ static void MTF02_ParseReceived(uint32_t len)
         return;
     }
 
+    /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
+    AFC_DcacheInvalidateRange((uint32_t)s_mtf02RxBuf, (uint32_t)s_mtf02RxBuf + MTF02_MAX_RX_SIZE);
+
     g_mtf02ByteCnt += len;   /* 诊断：累计 DMA 收到的字节数 */
 
     /* 诊断：快照本次突发原始字节，供 GDB/Live Watch 直读（判字节是否刷新） */

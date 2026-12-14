@@ -243,20 +243,24 @@ void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbIm
         s_logSnap.gyroMeasDegS[i] = gyroMeasDegS[i];
     }
 
-    /* 门控分支 1 & 2：未解锁 或 已着陆完成 -> 清零 PID 积分与滤波历史，输出 0(或测试值)/怠速并返回 */
-    if (!cmd->bArmedEnable || cmd->bLandComplete) {
+    /* 门控分支 1 & 2 & 3：电机安控断电 或 未解锁 或 已着陆完成
+     *   -> 清零 PID 积分与滤波历史，输出 0(硬断电/测试值)/怠速并返回。
+     *   电机安控 SG 向下=电调断电，最高优先，强制 0，不喂测试值/怠速。 */
+    if (!cmd->bMotorSafe || !cmd->bArmedEnable || cmd->bLandComplete) {
         s_pfnRateReset();
         /* 保持 prevGyro 跟踪当前真实陀螺，防止解锁瞬间 D 项产生微分尖峰 */
         for (int i = 0; i < 3; ++i) {
             s_bfState.prevGyroDegS[i] = gyroMeasDegS[i];
             s_logSnap.pTerm[i] = s_logSnap.iTerm[i] = s_logSnap.dTerm[i] = s_logSnap.axisOutNorm[i] = 0.0f;
         }
-        /* 未解锁：喂 Betaflight motor_disarmed[] 等价（电机测试值，超时自动回 0），非被测通道=0(disarm)；
+        /* 电机安控断电：硬 0；未解锁：喂 Betaflight motor_disarmed[] 等价（电机测试值，超时回 0）；
          * 已解锁但着陆：怠速。对齐 Betaflight mixer.c:480-485 —— 电机测试与实飞共用同一提交点。 */
         for (uint32_t m = 0; m < AFC_MAX_MOTORS; ++m) {
-            s_logSnap.motorOutNorm[m] = (!cmd->bArmedEnable)
-                ? motorTestGetDisarmVal((uint8_t)m)
-                : s_param.idleThrottle;
+            s_logSnap.motorOutNorm[m] = (!cmd->bMotorSafe)
+                ? 0.0f
+                : ((!cmd->bArmedEnable)
+                    ? motorTestGetDisarmVal((uint8_t)m)
+                    : s_param.idleThrottle);
         }
         CommitMotorOutputs(s_logSnap.motorOutNorm);
 

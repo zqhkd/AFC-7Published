@@ -121,4 +121,19 @@ void AFC7InitMotorCfgDefaults(TSHMMotorCfg* pCfg);
  */
 bool AFC7InitMotorCfgToShm(void);
 
+/**
+ * @brief RC 通道校准缺省构造（恒等：min=1000/trim=1500/max=2000/dz=0/rev=0，CH1~CH8）。
+ *        供 LoadUavConfig 的 RAM 主拷贝初始化与 AFC7UpdateRcCalibToShm 兜底共用。
+ */
+void AFC7InitRcCalibDefaults(TRcCalib* pCalib);
+
+/**
+ * @brief 分区1 RC 通道校准更新 (A35 → M33)
+ *        QGC 遥控器校准页下发 RC1~RC8 MIN/TRIM/MAX/DZ/REVERSED 后，
+ *        以新 TRcCalib 回写分区1 payload.rcCalib（读取并保持 sysState/sysParams/motorCfg 不变）。
+ * @param pCalib RC 通道校准快照
+ * @return true=已写入, false=SHM 未映射或参数为空
+ */
+bool AFC7UpdateRcCalibToShm(const TRcCalib* pCalib);
+
 #endif /* AFC7_SHAREDMEM_MAP_H */

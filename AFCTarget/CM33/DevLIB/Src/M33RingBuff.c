@@ -50,6 +50,13 @@ bool M33RingBuff_Push(M33RingBuff_t *rb, const void *pElement)
         return false;
     }
 
+    /* SPSC 铁律：生产者只碰 head、消费者只碰 tail。本实现为保留「覆盖最老数据」语义，
+     * 满时生产者会追尾改 tail，故必须关中断原子化（与 Pop 的关中断临界区对偶）——
+     * 否则与消费者 Pop 的 tail 读写竞争，导致 head/tail 撕裂、队列状态错乱（GPS 融合
+     * 停摆根因）。2kHz ISR 内调用时 PRIMASK 本为 1，保存-恢复为无害空操作。 */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
     uint32_t mask = rb->capacity - 1U;
     uint32_t nextHead = (rb->head + 1U) & mask;
 
@@ -60,8 +67,10 @@ bool M33RingBuff_Push(M33RingBuff_t *rb, const void *pElement)
     rb->head = nextHead;
 
     if (nextHead == rb->tail) {
-        rb->tail = (rb->tail + 1U) & mask; // 追尾覆盖最老数据
+        rb->tail = (rb->tail + 1U) & mask; // 追尾覆盖最老数据（关中断下原子）
     }
+
+    __set_PRIMASK(primask);
 #ifdef ARBITRATE_ETC_TEST_TIME_STUB
     PERF_END(PERF_IDX_RINGBUFF_PUSH);
 #endif

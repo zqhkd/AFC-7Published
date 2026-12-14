@@ -366,6 +366,9 @@ static void GpsParseReceived(uint32_t len)
         return;
     }
 
+    /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
+    AFC_DcacheInvalidateRange((uint32_t)g_sGpsComRxBuf, (uint32_t)g_sGpsComRxBuf + GpsCom_MAX_Rx_SIZE);
+
     g_gpsByteCnt += len;   /* 诊断：累计 DMA 收到的字节数 */
 
     /* 诊断：快照本次突发的前 128 字节，供 GDB/Live Watch 直读原始 NMEA（判字节是否刷新） */

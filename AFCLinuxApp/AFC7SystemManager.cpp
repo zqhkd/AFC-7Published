@@ -185,8 +185,8 @@ constexpr TPx4IntParamEntry kPx4IntParamTable[] = {
     // ---- 遥控通道映射 (QGC 必需参数：缺失会报「缺少参数」并锁配置页) ----
     {"RC_MAP_ROLL",     1},        // 横滚   → RC 通道 1
     {"RC_MAP_PITCH",    2},        // 俯仰   → RC 通道 2
-    {"RC_MAP_YAW",      3},        // 偏航   → RC 通道 3
-    {"RC_MAP_THROTTLE", 4},        // 油门   → RC 通道 4
+    {"RC_MAP_YAW",      4},        // 偏航   → RC 通道 4（Mode2 左手油门/偏航）
+    {"RC_MAP_THROTTLE", 3},        // 油门   → RC 通道 3（Mode2 左手油门/偏航）
     {"RC_MAP_FLTMODE",  5},        // 飞行模式开关 → RC 通道 5
     {"RC_MAP_MODE_SW",  5},        // 旧版命名兼容 (QGC 4.4.4 可能查 MODE_SW)
 
@@ -779,16 +779,19 @@ void AFC7SystemManager::InitVirtualParams() {
     {
         char nm[24];
         for (uint8_t ch = 1; ch <= 8; ++ch) {
-            snprintf(nm, sizeof(nm), "RC%u_MIN", ch);
-            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MinUs));
-            snprintf(nm, sizeof(nm), "RC%u_TRIM", ch);
-            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16TrimUs));
-            snprintf(nm, sizeof(nm), "RC%u_MAX", ch);
-            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MaxUs));
-            snprintf(nm, sizeof(nm), "RC%u_DZ", ch);
-            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16DzUs));
-            snprintf(nm, sizeof(nm), "RC%u_REVERSED", ch);
-            m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed));
+            auto provide = [&](const char* suffix, int32_t val) {
+                snprintf(nm, sizeof(nm), "RC%u_%s", ch, suffix);
+                auto r = m_paramServer->provide_param_int(nm, val);
+                if (r != mavsdk::ParamServer::Result::Success) {
+                    fprintf(stderr, "[CFG] provide %s -> result %d\n", nm, static_cast<int>(r));
+                }
+            };
+            provide("MIN", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MinUs));
+            provide("TRIM", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16TrimUs));
+            provide("MAX", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MaxUs));
+            provide("DZ", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16DzUs));
+            provide("REV", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed ? -1 : 1));
+            provide("REVERSED", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed));
         }
     }
 
@@ -838,6 +841,7 @@ void AFC7SystemManager::InitVirtualParams() {
 
 void AFC7SystemManager::OnParamIntChanged(mavsdk::ParamServer::IntParam param) {
     // [DEBUG ANCHOR]: 收到 int 参数变更 (QGC PARAM_SET)。断点观察：param.name / param.value。
+    fprintf(stderr, "[PARAM] int %s = %d\n", param.name.c_str(), param.value);
 
     // 阶段 1.6：无人机配置参数 (可写) —— 接受新值并同步 SHM 分区1 + afc7Config.json。
     //   MAVSDK 的 process_param_set_internally 在触发本回调之前已更新内存参数并回发
@@ -975,7 +979,8 @@ static bool ParseRcCalibParamName(const std::string& name, int& chIdx, int& fiel
     else if (strcmp(p, "TRIM")     == 0) field = 1;
     else if (strcmp(p, "MAX")      == 0) field = 2;
     else if (strcmp(p, "DZ")       == 0) field = 3;
-    else if (strcmp(p, "REVERSED") == 0) field = 4;
+    else if (strcmp(p, "REV")      == 0) field = 4;   /* PX4: -1=反向 0=自动 1=正常 */
+    else if (strcmp(p, "REVERSED") == 0) field = 5;   /* ArduPilot: 0=正常 1=反向 */
     else return false;
     chIdx = ch - 1;
     return true;
@@ -1089,7 +1094,8 @@ bool AFC7SystemManager::OnUavConfigParamChanged(const mavsdk::ParamServer::IntPa
                 case 1: m_rcCalib.ch[rcChIdx].u16TrimUs  = static_cast<uint16_t>(v < 0 ? 0 : v); break;
                 case 2: m_rcCalib.ch[rcChIdx].u16MaxUs   = static_cast<uint16_t>(v < 0 ? 0 : v); break;
                 case 3: m_rcCalib.ch[rcChIdx].u16DzUs    = static_cast<uint16_t>(v < 0 ? 0 : v); break;
-                case 4: m_rcCalib.ch[rcChIdx].u8Reversed = (v != 0) ? 1U : 0U; break;
+                case 4: m_rcCalib.ch[rcChIdx].u8Reversed = (v < 0) ? 1U : 0U; break;   /* PX4 REV: -1=反向 */
+                case 5: m_rcCalib.ch[rcChIdx].u8Reversed = (v != 0) ? 1U : 0U; break;  /* ArduPilot REVERSED */
                 default: return false;
             }
             AFC7UpdateRcCalibToShm(&m_rcCalib);
@@ -1435,6 +1441,12 @@ bool AFC7SystemManager::LoadUavConfig() {
     }
     fprintf(stderr, "[CFG] LoadUavConfig: optFlowReport=%d\n", m_optFlowReport ? 1 : 0);
 
+    // 遥控标校归一化 MANUAL_CONTROL 上报使能 (调试阶段开，正式可关)
+    if (j.contains("manualControlReport") && j["manualControlReport"].is_boolean()) {
+        m_manualControlReport = j["manualControlReport"].get<bool>();
+    }
+    fprintf(stderr, "[CFG] LoadUavConfig: manualControlReport=%d\n", m_manualControlReport ? 1 : 0);
+
     // 机架电机配置 (数组，JSON schema: [{"physCh","proto","minUs","maxUs"}, ...])
     if (j.contains("motor") && j["motor"].is_array()) {
         const auto& arr = j["motor"];
@@ -1550,6 +1562,7 @@ bool AFC7SystemManager::SaveUavConfig() {
         {"productKeyCode", m_productKeyCode},
         {"gpsSatReport",   m_gpsSatReport},
         {"optFlowReport",  m_optFlowReport},
+        {"manualControlReport", m_manualControlReport},
         {"motorCount",     static_cast<int>(m_motorCfg.u8MotorCount)},
         {"motor",          motorArr},
         {"rcCalib",        rcCalibArr},
@@ -1687,6 +1700,86 @@ void AFC7SystemManager::PublishRcChannels(const TRcData& rc) {
         {"rssi", rc.u8Rssi}
     }.dump();
 
+    m_mavlinkDirect->send_message(msg);
+}
+
+/* RC 标校换算（镜像 M33 AFCRcCom.c RcCalibrateUs；标校唯一真源在 M33，此处仅用于 MANUAL_CONTROL 调试上行） */
+static uint16_t A35RcCalibrateUs(const TRcChCalib& c, uint16_t rawUs)
+{
+    uint16_t us = rawUs;
+    if (c.u8Reversed) {
+        us = (uint16_t)((int32_t)c.u16MinUs + (int32_t)c.u16MaxUs - (int32_t)rawUs);
+    }
+    int32_t v = (int32_t)us - (int32_t)c.u16TrimUs;
+    if (v > (int32_t)c.u16DzUs)          v -= (int32_t)c.u16DzUs;
+    else if (v < -(int32_t)c.u16DzUs)    v += (int32_t)c.u16DzUs;
+    else                                  v = 0;
+    float n;
+    int32_t spanHi = (int32_t)c.u16MaxUs - (int32_t)c.u16TrimUs;
+    int32_t spanLo = (int32_t)c.u16TrimUs - (int32_t)c.u16MinUs;
+    if (v >= 0) n = (spanHi > 0) ? (float)v / (float)spanHi : 0.0f;
+    else        n = (spanLo > 0) ? (float)v / (float)spanLo : 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    if (n < -1.0f) n = -1.0f;
+    return (uint16_t)(1500 + (int32_t)(n * 500.0f));
+}
+
+/* 油门通道标校（两点映射，镜像 M33 AFCRcCom.c RcCalibrateThrottleUs） */
+static uint16_t A35RcCalibrateThrottleUs(const TRcChCalib& c, uint16_t rawUs)
+{
+    uint16_t us = rawUs;
+    if (c.u8Reversed) {
+        us = (uint16_t)((int32_t)c.u16MinUs + (int32_t)c.u16MaxUs - (int32_t)rawUs);
+    }
+    int32_t span = (int32_t)c.u16MaxUs - (int32_t)c.u16MinUs;
+    if (span <= 0) {
+        return 1000;
+    }
+    int32_t v = (int32_t)us - (int32_t)c.u16MinUs;
+    float n = (float)v / (float)span;
+    if (n < 0.0f) n = 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    return (uint16_t)(1000 + (int32_t)(n * 1000.0f));
+}
+
+void AFC7SystemManager::PublishManualControl(const TRcData& rc) {
+    if (!m_mavlinkDirect) {
+        return;
+    }
+
+    // MANUAL_CONTROL (msg 69)：标校后归一化值（对照 PX4 rc_update → rc_channels → MANUAL_CONTROL），
+    //   供 QGC MAVLink Inspector 侦听调试。通道映射 AETR：CH1=roll, CH2=pitch, CH3=throttle, CH4=yaw。
+    //   canonical us ∈ [1000,2000]：roll/pitch/yaw 归一化 [-1000,1000] = (canonical-1500)*2；
+    //                               throttle 归一化 [0,1000] = canonical-1000。
+    int32_t roll     = A35RcCalibrateUs(m_rcCalib.ch[0], rc.iChannel[0]);
+    int32_t pitch    = A35RcCalibrateUs(m_rcCalib.ch[1], rc.iChannel[1]);
+    int32_t throttle = A35RcCalibrateThrottleUs(m_rcCalib.ch[2], rc.iChannel[2]);
+    int32_t yaw      = A35RcCalibrateUs(m_rcCalib.ch[3], rc.iChannel[3]);
+
+    mavsdk::MavlinkDirectServer::MavlinkMessage msg;
+    msg.message_name        = "MANUAL_CONTROL";
+    msg.system_id           = 43;
+    msg.component_id        = 1;
+    msg.target_system_id    = 0;
+    msg.target_component_id = 0;
+    msg.fields_json = nlohmann::json{
+        {"target",  0},
+        {"x",       static_cast<int16_t>((pitch - 1500) * 2)},    /* pitch */
+        {"y",       static_cast<int16_t>((roll - 1500) * 2)},     /* roll  */
+        {"z",       static_cast<int16_t>(throttle - 1000)},       /* throttle */
+        {"r",       static_cast<int16_t>((yaw - 1500) * 2)},      /* yaw */
+        {"buttons", 0},
+        {"buttons2", 0},
+        {"enabled_extensions", static_cast<uint8_t>(0xFC)},        /* aux1~aux6 有效（bit2~bit7） */
+        {"s",       0},
+        {"t",       0},
+        {"aux1",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[4], rc.iChannel[4]) - 1500) * 2)},   /* CH5 */
+        {"aux2",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[5], rc.iChannel[5]) - 1500) * 2)},   /* CH6 */
+        {"aux3",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[6], rc.iChannel[6]) - 1500) * 2)},   /* CH7 */
+        {"aux4",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[7], rc.iChannel[7]) - 1500) * 2)},   /* CH8 */
+        {"aux5",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[8], rc.iChannel[8]) - 1500) * 2)},   /* CH9 */
+        {"aux6",    static_cast<int16_t>((A35RcCalibrateUs(m_rcCalib.ch[9], rc.iChannel[9]) - 1500) * 2)}    /* CH10 */
+    }.dump();
     m_mavlinkDirect->send_message(msg);
 }
 
@@ -2091,11 +2184,12 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         }
 
     } else if (command == MAV_CMD_PREFLIGHT_CALIBRATION) {
-        // QGC 标定指令 → 立即 ACK，并按 param1/param5/param7 决定模拟哪种标定流程
+        // QGC 标定指令 → 立即 ACK，并按 param1/2/4/5/7 决定处理哪种标定流程
         SendCommandAck(command, originSys, originComp);
 
         float param1 = 0.0f;
         float param2 = 0.0f;
+        float param4 = 0.0f;
         float param5 = 0.0f;
         float param7 = 0.0f;
         if (j.contains("param1") && j["param1"].is_number()) {
@@ -2103,6 +2197,9 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         }
         if (j.contains("param2") && j["param2"].is_number()) {
             param2 = j["param2"].get<float>();
+        }
+        if (j.contains("param4") && j["param4"].is_number()) {
+            param4 = j["param4"].get<float>();
         }
         if (j.contains("param5") && j["param5"].is_number()) {
             param5 = j["param5"].get<float>();
@@ -2116,6 +2213,8 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         if (param2 > 0.5f && param2 < 1.5f) {   // param2 == 1 → 磁罗盘标定 (旧式)
             StartMagCalSequence();
         }
+        // param4 == 1 → RC 遥控器标定 (Radio calibration)：QGC 标校页自行读 RC_CHANNELS 采集
+        //   min/trim/max 并写 RCn_MIN/TRIM/MAX/REV/DZ 参数；A35 只需 ACK，不参与换算、也不触发其它标定。
         if (param5 > 0.5f && param5 < 1.5f) {   // param5 == 1 → 加速度计标定 (6 位置)
             StartAccelCalSequence();
         } else if (param5 > 1.5f && param5 < 2.5f) {   // param5 == 2 → 板级水平标定
@@ -2123,12 +2222,15 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         }
         // param7：ESC 标定 (PX4 约定)。param7==1 → 全通道 2000us(最大，进入标定)；
         // param7==0 → 全通道 1000us(最小，保存)。仅 PWM 电调有效，DShot 为 no-op（M33 侧忽略）。
-        if (param7 > 0.5f) {
-            SendEscCalib(2000);
-            fprintf(stderr, "[A35] ESC CALIB start (all -> 2000us)\n");
-        } else if (j.contains("param7") && param7 >= 0.0f && param7 < 0.5f) {
-            SendEscCalib(1000);
-            fprintf(stderr, "[A35] ESC CALIB stop (all -> 1000us)\n");
+        // 【修复】仅当非 RC 标校(param4!=1)时才处理 param7，避免 RC 标校下发时 param7=0 被误判为 ESC stop。
+        if (param4 < 0.5f) {
+            if (param7 > 0.5f) {
+                SendEscCalib(2000);
+                fprintf(stderr, "[A35] ESC CALIB start (all -> 2000us)\n");
+            } else if (j.contains("param7") && param7 >= 0.0f && param7 < 0.5f) {
+                SendEscCalib(1000);
+                fprintf(stderr, "[A35] ESC CALIB stop (all -> 1000us)\n");
+            }
         }
 
     } else if (command == MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN) {
@@ -2842,6 +2944,9 @@ void AFC7SystemManager::PublishTelemetryOnce() {
         TRcData rc;
         if (FetchRcData(rc)) {
             PublishRcChannels(rc);
+            if (m_manualControlReport) {
+                PublishManualControl(rc);   /* 标校后归一化值（QGC MAVLink Inspector 侦听 MANUAL_CONTROL 调试） */
+            }
             /* 遥控绑定测试：AFC_RC_TEST_CH>0 且 AFC_TEST_EN=1 时，把该 RC 通道(us)映射到 [-1,+1]
              * 驱动 m_motorTestVal，并持续下发给舵机/电机（替代 QGC「Set RC to Param」）。 */
             if (m_rcTestCh > 0 && m_rcTestCh <= 16 && m_motorTestEn) {

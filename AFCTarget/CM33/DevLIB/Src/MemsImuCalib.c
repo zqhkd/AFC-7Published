@@ -29,6 +29,10 @@ static MemsImuCompCtx s_ctx[MEMS_IMU_COUNT];
 static volatile EMemsCalibPhase s_phase = MEMS_CALIB_PHASE_STANDBY;
 static uint32_t s_armingStepCount = 0U;   /* ARMING 阶段步数计数 (1kHz 调度，超时判失败) */
 
+/* 统一解锁/上锁请求（供标校状态机消费）：由运动控制层 50Hz 慢环经 MemsImuCalibSetArmRequest
+ * 写入，本模块 1kHz 调度读。与 s_phase 同跨任务共享，volatile 保证可见性。 */
+static volatile uint8_t s_armRequest = AFC7_ARMCMD_NONE;
+
 /* ======================= 内部辅助 ======================= */
 
 /** @brief 重置单路陀螺零偏窗口 + 锁存零偏（进入 ARMING / 上锁退回时调用） */
@@ -167,6 +171,7 @@ void MemsImuCalibInit(void)
     }
 
     s_phase = MEMS_CALIB_PHASE_STANDBY;
+    s_armRequest = AFC7_ARMCMD_NONE;
 }
 
 void MemsImuCalibSetCalib(EMemsImuId id, const TImuCalib *pCalib)
@@ -196,13 +201,18 @@ EMemsCalibPhase MemsImuCalibGetPhase(void)
     return s_phase;
 }
 
-void MemsImuCalibStateMachineStep(uint8_t armCmd)
+void MemsImuCalibSetArmRequest(uint8_t u8ArmReq)
+{
+    s_armRequest = u8ArmReq;
+}
+
+void MemsImuCalibStateMachineStep(void)
 {
     uint8_t id;
 
     switch (s_phase) {
         case MEMS_CALIB_PHASE_STANDBY:
-            if (armCmd == AFC7_ARMCMD_ARM) {
+            if (s_armRequest == AFC7_ARMCMD_ARM) {
                 /* 收到解锁请求：进入拦截态，重置两路陀螺零偏窗口，开始高频采样 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
@@ -222,7 +232,7 @@ void MemsImuCalibStateMachineStep(uint8_t armCmd)
                     s_ctx[id].gyroBias[2] = s_ctx[id].gyroCalib.bias[2];
                 }
                 s_phase = MEMS_CALIB_PHASE_ARMED;
-            } else if (armCmd == AFC7_ARMCMD_DISARM) {
+            } else if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 拦截途中撤回解锁请求：退回待机 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
@@ -236,7 +246,7 @@ void MemsImuCalibStateMachineStep(uint8_t armCmd)
             break;
 
         case MEMS_CALIB_PHASE_ARMED:
-            if (armCmd == AFC7_ARMCMD_DISARM) {
+            if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 上锁：退回待机，重置窗口供下次解锁再校零 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
@@ -246,7 +256,7 @@ void MemsImuCalibStateMachineStep(uint8_t armCmd)
             break;
 
         case MEMS_CALIB_PHASE_FAULT:
-            if (armCmd == AFC7_ARMCMD_DISARM) {
+            if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 标定失败仅能上锁复位退出，等待用户处理 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);

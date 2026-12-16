@@ -162,7 +162,7 @@ void SBusRC_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
     __enable_irq();
 
     rc.u64TimeSampleUs = u64QueryUs;
-    SensorPushFrame(SENSOR_RC_SBUS, &rc, u64QueryUs);
+    SensorPushFrame(SENSOR_RC_SBUS, &rc, u64QueryUs);   /* 上行原始 us（QGC 标校页采集原始 min/trim/max） */
 }
 
 /* ==========================================================================

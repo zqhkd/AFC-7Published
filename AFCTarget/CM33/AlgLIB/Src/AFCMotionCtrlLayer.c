@@ -45,6 +45,7 @@ static inline float Wrap180(float angDeg) {
 static TAfcMotionCtrlParam s_param;
 static TAfcMotionCtrlState s_state;
 static bool             s_initialized = false;
+static bool             s_rcArmPending = false;   /* RC 外八字解锁请求锁存（跨陀螺标校窗口保持） */
 
 /* 上电水平静置检查（对齐 AFC-6 level_space_check / System_Init_Status）：
  * 加计模长≈g（无振动/自由落体）+ 水平分量小（小倾角）+ 静止（|ω|<0.1rad/s），
@@ -53,7 +54,7 @@ static uint16_t s_levelReadyCount = 0;
 #define AFC7_LEVEL_INIT_STEPS  130U   /* 50Hz 下 130 拍 ≈ 2.6s（AFC-6 同款阈值） */
 #define AFC7_ARM_MAX_TILT_RAD  0.35f  /* 解锁初始倾角上限 ≈20° */
 
-/* GDB 观测数组 (0:runCnt 1:ground 2:armed 3:landComplete 4:navCmdSeq 5:armCmd) */
+/* GDB 观测数组 (0:runCnt 1:ground 2:armed 3:landComplete 4:navCmdSeq 5:armCmd 6:flyMode 7:rcArmPending) */
 volatile uint32_t s_midLoopObs[8] = { 0 };
 
 /* ============================ 姿态/高度估计已下沉至统一估计器 ============================
@@ -152,6 +153,7 @@ void AfcMotionCtrlLayerInit(void)
     s_state.targetYawDeg  = 0.0f;
     s_state.targetAltM    = 0.0f;
     AfcArmingInit();                /* 解锁状态真源：上电强制未解锁 */
+    s_rcArmPending = false;         /* RC 解锁锁存复位（与解锁态同生命周期，上电强制清除） */
     g_Afc6CfEstimator.init();       /* 首飞互补滤波估计器初始化 */
     s_initialized = true;
 }
@@ -263,11 +265,12 @@ static uint8_t ResolveFlyMode(const uint16_t rcChUs[16])
 static uint16_t s_armGestureTick = 0;
 static bool    s_armGestureHeldPrev = false;
 
+__attribute__((noinline))   /* -O2 下防止被内联进 StepSlow，保持独立符号供 GDB 断点 */
 static bool UpdateRcArmGesture(const uint16_t rcChUs[16], uint32_t dtMs)
 {
-    /* 外八字 = roll/pitch 高位(>HIGH) + 油门/方向 低位(<LOW) */
+    /* 外八字（双杆向下外八字）= roll 高位(>HIGH) + pitch/油门/方向 低位(<LOW) */
     bool armGesture = (rcChUs[AFC7_RC_CH_ROLL]     > AFC7_RC_ARM_STICK_HIGH_US) &&
-                      (rcChUs[AFC7_RC_CH_PITCH]    > AFC7_RC_ARM_STICK_HIGH_US) &&
+                      (rcChUs[AFC7_RC_CH_PITCH]    < AFC7_RC_ARM_STICK_LOW_US)  &&
                       (rcChUs[AFC7_RC_CH_THROTTLE] < AFC7_RC_ARM_STICK_LOW_US)  &&
                       (rcChUs[AFC7_RC_CH_YAW]      < AFC7_RC_ARM_STICK_LOW_US);
 
@@ -430,11 +433,30 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
 
         /* 外八字解锁手势（上升沿）；自动上锁（AFC-6 Auto_Armed_Check）；上锁不设独立内八字手势，
          * 而是「已解锁且已着陆时再打外八字」toggle（对齐 AFC-6 Motors_Armed_Check）。
-         * 用上升沿而非电平：外八字保持期间不会反复 toggle，杜绝解锁↔上锁振荡。 */
+         * 用上升沿而非电平：外八字保持期间不会反复 toggle，杜绝解锁↔上锁振荡。
+         * 【RC 解锁锁存】手势是瞬态上升沿，但陀螺标校需数百 ms 才收敛放行，故把
+         *  「外八字解锁请求」锁存到解锁成功（或任一上锁源）为止，跨标校窗口保持，
+         *  对标 QGC 侧 ARM 在 SHM 分区5 的电平（ARM 保持到 DISARM）。 */
         bool bArmGestureEdge = UpdateRcArmGesture(rcChUs, dtMs);
+        if (bArmGestureEdge) {
+            s_rcArmPending = !s_state.bArmed;   /* 未解锁→锁存解锁请求；已解锁→toggle 上锁并清锁存 */
+        }
         bool bAutoDisarm = AutoDisarmCheck(imu, rcChUs, s_state.thrustSpNorm);  /* 用上一拍推力，1 帧延迟可忽略 */
-        bool bRcArmReq    = bArmGestureEdge;
+        bool bRcArmReq    = s_rcArmPending;
         bool bRcDisarmReq = bAutoDisarm || (bArmGestureEdge && s_state.bArmed && s_state.bLandComplete);
+
+        /* 统一标校请求：必须在预检屏蔽 ARM 之前用原始 armCmd/锁存判定，否则标校永远不触发。
+         * 任一解锁源（QGC ARM / RC 锁存）触发陀螺标校；任一上锁源（失控/QGC DISARM/自动上锁）复位标校。
+         * 写入共享请求 → SensCap 1kHz 任务经 MemsImuCalibStateMachineStep 消费推进。 */
+        {
+            uint8_t calibArmReq = AFC7_ARMCMD_NONE;
+            if (bRcFailsafe || (armCmd == AFC7_ARMCMD_DISARM) || bRcDisarmReq) {
+                calibArmReq = AFC7_ARMCMD_DISARM;
+            } else if ((armCmd == AFC7_ARMCMD_ARM) || s_rcArmPending) {
+                calibArmReq = AFC7_ARMCMD_ARM;
+            }
+            MemsImuCalibSetArmRequest(calibArmReq);
+        }
 
         /* 解锁前检查（对齐 AFC-6 Armed_Enable_Done + PX4/Betaflight pre-arm）：
          * ① 上电水平静置检查完成（bSystemInit）；② 陀螺标校收敛（ARMED）；
@@ -445,13 +467,18 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
                          (fabsf(navState->fEulerRad[1]) < AFC7_ARM_MAX_TILT_RAD);
         if (!bPreArmOk) {
             if (armCmd == AFC7_ARMCMD_ARM) armCmd = AFC7_ARMCMD_NONE;
-            bRcArmReq = false;
+            bRcArmReq = false;   /* 预检未过：暂不放行 RC 解锁（锁存保持，标校继续推进） */
         }
 
         EAfcArmEvt armEvt = AfcArmingUpdate(armCmd, bRcArmReq, bRcDisarmReq, bRcFailsafe);
         s_state.bArmed = AfcArmingIsArmed();                          /* 镜像到运动控制层状态 */
         ProcessArmEvent(armEvt);
         GroundLandDetect(accNorm);
+
+        /* 解锁成功或上锁 → 清 RC 锁存（解锁请求已消费 / 上锁取消待解锁） */
+        if (armEvt == AFC_ARM_EVT_ARMED || armEvt == AFC_ARM_EVT_DISARMED) {
+            s_rcArmPending = false;
+        }
     }
 
     /* 6. 模式切换副作用：进入定高/定点/全自主（含从手动切来）时重锁当前高度/航向/水平位置，防止目标跳变 */
@@ -521,6 +548,7 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
     s_midLoopObs[4] = (navCmd != NULL) ? navCmd->u32CmdSeq : 0U;
     s_midLoopObs[5] = (navCmd != NULL) ? navCmd->u8ArmCmd : 0U;
     s_midLoopObs[6] = s_state.u8FlyMode;   /* 观测当前飞行模式 */
+    s_midLoopObs[7] = s_rcArmPending ? 1U : 0U;   /* 观测 RC 解锁锁存（外八字请求是否已锁存） */
 }
 
 void AfcMotionCtrlLayerGetState(TAfcMotionCtrlState *out)

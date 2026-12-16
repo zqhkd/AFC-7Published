@@ -191,6 +191,94 @@ static void RcCommit(const uint16_t us[16], uint8_t rssi, uint8_t failsafe)
 }
 
 /* =========================================================================
+ * RC 通道校准（原始 us → canonical us，标校逻辑封装在本模块）
+ *   - RcCalibrateUs：单通道 原始 us → canonical us（反向 → 死区 → 行程映射，min→1000/max→2000）
+ *   - RcGetCalibratedUs：16 通道批量输出（CH1~8 标校，CH9~16 直通）
+ *   - RcSetCalib：装载标校参数（NULL=恒等缺省 min1000/trim1500/max2000/dz0/rev0）
+ * ========================================================================= */
+static TRcCalib s_rcCalib;
+
+static void RcCalibSetDefaults(TRcCalib *pCalib)
+{
+    for (uint8_t i = 0; i < 8; i++) {
+        pCalib->ch[i].u16MinUs   = AFC7_RC_MIN_US;   /* 1000 */
+        pCalib->ch[i].u16TrimUs  = AFC7_RC_MID_US;   /* 1500 */
+        pCalib->ch[i].u16MaxUs   = AFC7_RC_MAX_US;   /* 2000 */
+        pCalib->ch[i].u16DzUs    = 0U;
+        pCalib->ch[i].u8Reversed = 0U;
+        pCalib->ch[i].u8Reserved[0] = pCalib->ch[i].u8Reserved[1] = pCalib->ch[i].u8Reserved[2] = 0U;
+    }
+}
+
+uint16_t RcCalibrateUs(const TRcChCalib *c, uint16_t rawUs)
+{
+    uint16_t us = rawUs;
+    /* 1. 反向 */
+    if (c->u8Reversed) {
+        us = (uint16_t)((int32_t)c->u16MinUs + (int32_t)c->u16MaxUs - (int32_t)rawUs);
+    }
+    /* 2. 死区（中位附近） */
+    int32_t v = (int32_t)us - (int32_t)c->u16TrimUs;
+    if (v > (int32_t)c->u16DzUs)          v -= (int32_t)c->u16DzUs;
+    else if (v < -(int32_t)c->u16DzUs)    v += (int32_t)c->u16DzUs;
+    else                                  v = 0;
+    /* 3. 行程映射到 [-1,1] */
+    float n;
+    int32_t spanHi = (int32_t)c->u16MaxUs - (int32_t)c->u16TrimUs;
+    int32_t spanLo = (int32_t)c->u16TrimUs - (int32_t)c->u16MinUs;
+    if (v >= 0) n = (spanHi > 0) ? (float)v / (float)spanHi : 0.0f;
+    else        n = (spanLo > 0) ? (float)v / (float)spanLo : 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    if (n < -1.0f) n = -1.0f;
+    /* 4. 映射回 canonical us：1500 + n*500 */
+    return (uint16_t)((int32_t)AFC7_RC_MID_US + (int32_t)(n * 500.0f));
+}
+
+void RcSetCalib(const TRcCalib *pCalib)
+{
+    /* 启动期装载（MainLoopTask / ReloadSysParamsFromShm 调用），控制环启动前完成，无需关中断。
+     * 若未来改为运行期热更新，需 __disable_irq 保护（与 RcGetCalibratedUs 的读竞争）。 */
+    if (pCalib != NULL) {
+        s_rcCalib = *pCalib;
+    } else {
+        RcCalibSetDefaults(&s_rcCalib);
+    }
+}
+
+/* 油门通道标校（两点映射）：油门 0%~100% 非自回中，用 [min, max] 线性映射到 canonical [1000, 2000]，
+ * 不参与 trim/死区的三点映射。否则 QGC 把 throttle trim 记成 min（下）时，油门打到下会被误当「中位」
+ * （canonical 1500），导致外八字解锁的「油门<1200」判据永远不成立。 */
+static uint16_t RcCalibrateThrottleUs(const TRcChCalib *c, uint16_t rawUs)
+{
+    uint16_t us = rawUs;
+    if (c->u8Reversed) {
+        us = (uint16_t)((int32_t)c->u16MinUs + (int32_t)c->u16MaxUs - (int32_t)rawUs);
+    }
+    int32_t span = (int32_t)c->u16MaxUs - (int32_t)c->u16MinUs;
+    if (span <= 0) {
+        return AFC7_RC_MIN_US;   /* 行程无效，退化回最小 */
+    }
+    int32_t v = (int32_t)us - (int32_t)c->u16MinUs;
+    float n = (float)v / (float)span;   /* ∈ [0, 1]（raw ∈ [min, max]） */
+    if (n < 0.0f) n = 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    /* canonical us = 1000 + n*1000（min→1000、max→2000） */
+    return (uint16_t)((int32_t)AFC7_RC_MIN_US + (int32_t)(n * 1000.0f));
+}
+
+void RcGetCalibratedUs(uint16_t out[16])
+{
+    for (uint8_t i = 0; i < 8; i++) {
+        if (i == AFC7_RC_CH_THROTTLE) {
+            out[i] = RcCalibrateThrottleUs(&s_rcCalib.ch[i], g_rcChUs[i]);   /* 油门两点映射 */
+        } else {
+            out[i] = RcCalibrateUs(&s_rcCalib.ch[i], g_rcChUs[i]);           /* 自回中三点映射 */
+        }
+    }
+    for (uint8_t i = 8; i < 16; i++) { out[i] = g_rcChUs[i]; }
+}
+
+/* =========================================================================
  * 协议解析器
  * ========================================================================= */
 /* SBUS：搜索 0x0F 帧头，25 字节标准帧，提取 16 通道 + flags */
@@ -537,6 +625,7 @@ static bool RcUartReconfig(uint8_t proto)
 void initRc(void)
 {
     g_bUsedOfRc = false;
+    RcCalibSetDefaults(&s_rcCalib);   /* RC 通道校准缺省恒等，分区1 有效校准则在 ReloadSysParamsFromShm 覆盖 */
 
     /* 协议选择：唯一真源 A35 侧 afc7Config.json，经 SHM 分区1 T_SHM_SysParams 下发，
      * M33 启动期 ReloadSysParamsFromShm 缓存至 g_u8RcProtocol；AUTO(0)/越界回落 SBUS。 */

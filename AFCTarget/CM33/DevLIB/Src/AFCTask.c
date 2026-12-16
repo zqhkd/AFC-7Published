@@ -51,6 +51,7 @@
 #include "AFCRateStabCmd.h" /* 运动控制层 → 速率稳定层 同核无锁指令缓冲（rateSpDegS + thrustSpNorm + 解锁/着陆标志） */
 #include "AFCMotionCtrlLayer.h"  /* 50Hz 运动控制层（BF 姿态角 P + AFC-6 位置/定高串级 + 状态机） */
 #include "Afc6CfEstimator.h"  /* 首飞互补滤波估计器（IAfcNavEstimator 实例 g_Afc6CfEstimator） */
+#include "AFCArming.h"        /* AfcArmingIsArmed —— 运行时解锁状态真源（电机测试/ESC 标校安全门控） */
 #include "AFCNavRouter.h"     /* 导航量测路由（采集→融合 SPSC 通道，B4） */
 #include "AFCNavAdapters.h"   /* 传感器量测适配器（驱动→TNavMeasPacket→路由，B3） */
 #include "AFCControlParam.h" /* TAfcCtrlParamShm（ReloadCtrlParamFromShm 读分区7 float 参数区） */
@@ -355,20 +356,21 @@ void Task_AFCSensorCaptureEngine(void *argument)
         }
 
         /* 推进标校飞行阶段状态机 (STANDBY → ARMING 高频采陀螺零偏 → ARMED 放行解锁)。
+         * 解锁/上锁请求由运动控制层 50Hz 慢环经 MemsImuCalibSetArmRequest 统一写入
+         * (QGC + RC 手势 + 失控三源仲裁)，本任务仅 1kHz 消费推进状态机。
          * 关中断保护：内部 ResetGyro 的 memset 会与 2kHz 中断对 gyroCalib 的读写竞争。 */
-        GetNavControlCmdFromShm(&g_LocalNavCmd);
 #ifdef AFC7_CALIB_LOCAL_TEST
         {
             uint8_t stubArm = CalibTestStubInjectArm();
             if (stubArm != AFC7_ARMCMD_NONE) {
-                g_LocalNavCmd.u8ArmCmd = stubArm;   /* 测试桩注入覆盖 SHM 值 */
+                MemsImuCalibSetArmRequest(stubArm);   /* 测试桩注入覆盖统一请求 */
             }
         }
 #endif
         {
             uint32_t primask = __get_PRIMASK();
             __disable_irq();
-            MemsImuCalibStateMachineStep(g_LocalNavCmd.u8ArmCmd);
+            MemsImuCalibStateMachineStep();
             __set_PRIMASK(primask);
         }
 
@@ -440,44 +442,7 @@ static void ReloadSysParamsFromShm(void);
 /* 启动期把控制参数描述表写入 SHM 分区12（定义于 AlgLIB/Src/AFCControlParamDesc.c） */
 extern void AfcCtrlParamDescWriteToShm(void);
 
-/* RC 通道校准缺省 = 恒等（min=1000/trim=1500/max=2000/dz=0/rev=0），未校准时行为与旧版一致。 */
-static TRcCalib s_rcCalib;
-static void RcCalibSetDefaults(TRcCalib *pCalib)
-{
-    for (uint8_t i = 0; i < 8; i++) {
-        pCalib->ch[i].u16MinUs   = AFC7_RC_MIN_US;   /* 1000 */
-        pCalib->ch[i].u16TrimUs  = AFC7_RC_MID_US;   /* 1500 */
-        pCalib->ch[i].u16MaxUs   = AFC7_RC_MAX_US;   /* 2000 */
-        pCalib->ch[i].u16DzUs    = 0U;
-        pCalib->ch[i].u8Reversed = 0U;
-        pCalib->ch[i].u8Reserved[0] = pCalib->ch[i].u8Reserved[1] = pCalib->ch[i].u8Reserved[2] = 0U;
-    }
-}
-
-/* 原始 us → canonical us（1000~2000，中位 1500）。应用顺序：反向 → 死区 → 行程映射。 */
-static uint16_t RcCalibrateUs(const TRcChCalib *c, uint16_t rawUs)
-{
-    uint16_t us = rawUs;
-    /* 1. 反向 */
-    if (c->u8Reversed) {
-        us = (uint16_t)((int32_t)c->u16MinUs + (int32_t)c->u16MaxUs - (int32_t)rawUs);
-    }
-    /* 2. 死区（中位附近） */
-    int32_t v = (int32_t)us - (int32_t)c->u16TrimUs;
-    if (v > (int32_t)c->u16DzUs)          v -= (int32_t)c->u16DzUs;
-    else if (v < -(int32_t)c->u16DzUs)    v += (int32_t)c->u16DzUs;
-    else                                  v = 0;
-    /* 3. 行程映射到 [-1,1] */
-    float n;
-    int32_t spanHi = (int32_t)c->u16MaxUs - (int32_t)c->u16TrimUs;
-    int32_t spanLo = (int32_t)c->u16TrimUs - (int32_t)c->u16MinUs;
-    if (v >= 0) n = (spanHi > 0) ? (float)v / (float)spanHi : 0.0f;
-    else        n = (spanLo > 0) ? (float)v / (float)spanLo : 0.0f;
-    if (n > 1.0f) n = 1.0f;
-    if (n < -1.0f) n = -1.0f;
-    /* 4. 映射回 canonical us：1500 + n*500 */
-    return (uint16_t)((int32_t)AFC7_RC_MID_US + (int32_t)(n * 500.0f));
-}
+/* RC 通道校准已下沉到 AFCRcCom.c（RcSetCalib / RcGetCalibratedUs），此处不再本地维护 s_rcCalib。 */
 
 void Task_AFCSimulinkModelScheduler(void *argument)
 {
@@ -531,8 +496,7 @@ void Task_AFCSimulinkModelScheduler(void *argument)
 
         /* 5. 250Hz 快环：姿态环（消费 navState + 本机 RC 通道）→ rateSpDegS（经 AFCRateStabCmd 原子下发） */
         uint16_t rcChUs[16];
-        for (uint8_t i = 0; i < 8; i++)  { rcChUs[i] = RcCalibrateUs(&s_rcCalib.ch[i], g_rcChUs[i]); }  /* CH1~8 经通道校准 */
-        for (uint8_t i = 8; i < 16; i++) { rcChUs[i] = g_rcChUs[i]; }                                    /* CH9~16 直通 */
+        RcGetCalibratedUs(rcChUs);   /* 标校后 canonical us（CH1~8 标校，CH9~16 直通） */
         AfcMotionCtrlLayerStepFast(&navState, rcChUs);
 
         /* 6. 50Hz 慢环：位置/速度/定高环 + 状态机（消费 navState + 原始比力 + RC 通道/失控） */
@@ -578,9 +542,9 @@ static void ReloadSysParamsFromShm(void)
 
     /* RC 通道校准：QGC 遥控器校准页下发。全 0（旧版 A35 未下发）回退恒等缺省。 */
     if (payload.rcCalib.ch[0].u16TrimUs != 0U && payload.rcCalib.ch[0].u16MaxUs != 0U) {
-        s_rcCalib = payload.rcCalib;
+        RcSetCalib(&payload.rcCalib);
     } else {
-        RcCalibSetDefaults(&s_rcCalib);
+        RcSetCalib(NULL);
     }
 
     // g_u8BoardToBodyRotation = AFC7_ROTATION_YAW_90; /* 临时调试：强制 NONE，避免板→体安装旋转未下发导致的姿态角错误 */
@@ -681,16 +645,16 @@ static void ProcessIpcActionReq(void)
             /* 电机测试：只写测试请求态 {mask, permil, deadline}，不碰电机外设。
              * 真正输出由 2kHz 速率环未解锁分支每拍经 motorTestGetDisarmVal 喂进统一提交点
              * （对齐 Betaflight msp.c:2945 只写 motor_disarmed[]、mixer.c:480-485 未解锁喂它）。
-             * 安全：仅未解锁(非 ARM)放行，防止测试请求在解锁后被误用。 */
-            if (g_LocalNavCmd.u8ArmCmd != AFC7_ARMCMD_ARM) {
+             * 安全：仅未解锁放行（运行时解锁状态真源 AfcArmingIsArmed，覆盖 QGC/RC 双源）。 */
+            if (!AfcArmingIsArmed()) {
                 motorTestSetRequest(req.args.motorTest.u32MotorMask,
                                     (int16_t)req.args.motorTest.u16PwmUs,   /* 有符号：电机[0,1000]/舵机[-1000,+1000] */
                                     req.args.motorTest.u16TimeoutMs);
             }
             break;
         case AFC7_IPC_CMD_ESC_CALIB:
-            /* 电调 PWM 标定：全通道强制 1000/2000us (仅 PWM 电调，DShot 忽略)。安全：未解锁放行 */
-            if (g_LocalNavCmd.u8ArmCmd != AFC7_ARMCMD_ARM) {
+            /* 电调 PWM 标定：全通道强制 1000/2000us (仅 PWM 电调，DShot 忽略)。安全：未解锁放行（AfcArmingIsArmed 覆盖 QGC/RC 双源） */
+            if (!AfcArmingIsArmed()) {
                 motorEscCalibAll(req.args.escCalib.u16PwmUs);
             }
             break;
@@ -754,7 +718,7 @@ void MainLoopTask(void *argument)
 {
     (void)argument;
 
-    RcCalibSetDefaults(&s_rcCalib);   /* RC 校准缺省恒等，分区1 有效校准则覆盖 */
+    RcSetCalib(NULL);   /* RC 校准缺省恒等，分区1 有效校准则覆盖 */
 
     /* 启动期把控制参数描述表（名字→偏移/默认，MBD 工具链生成）写入 SHM 分区12，
      * 供 A35 启动读取后按偏移寻址分区7 字节缓冲，实现 A35 与控制结构体彻底解耦。

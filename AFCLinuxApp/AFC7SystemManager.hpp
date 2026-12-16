@@ -183,6 +183,7 @@ private:
     //         经 MavlinkDirectServer 直发 RC_CHANNELS (msg 65)，驱动 QGC 遥控器页面校准。
     bool FetchRcData(TRcData& out);
     void PublishRcChannels(const TRcData& rc);
+    void PublishManualControl(const TRcData& rc);
 
     // 阶段二：自定义遥测上行 —— 以 NAMED_VALUE_FLOAT (msg 251) 命名值发往 QGC，
     //         QGC MAVLink Inspector 可直接观测该字段的动态曲线。
@@ -281,6 +282,9 @@ private:
 
     // ---- 光流/测距上报使能 (afc7Config.json 载入；地面测试/标定开/飞行关，默认关) ----
     bool m_optFlowReport{false};
+
+    // ---- 遥控标校归一化 MANUAL_CONTROL 上报使能 (afc7Config.json 载入；调试开/正式关，默认开) ----
+    bool m_manualControlReport{true};
 
     // ---- 遥控接收 + 集群 ID RAM 主拷贝 (afc7Config.json 载入 → SHM 分区1 T_SHM_SysParams) ----
     //   串口反相不是用户配置项：由「协议电平极性 + 板级 AFC7_RCIN_HW_INVERTER」异或确定，不进 JSON/SHM。

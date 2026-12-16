@@ -376,7 +376,7 @@ typedef enum {
 #define AFC7_RC_MAX_US        2000U  // 满杆上限
 
 // 外八字解锁手势（AFC-6 双杆 stick arming 同款），持续 AFC7_RC_ARM_HOLD_MS 才生效。
-//   外八字解锁 = roll(CH0)>HIGH 且 pitch(CH1)>HIGH 且 油门(CH2)<LOW 且 方向(CH3)<LOW
+//   外八字解锁 = roll(CH0)>HIGH 且 pitch(CH1)<LOW 且 油门(CH2)<LOW 且 方向(CH3)<LOW
 //   【上锁】沿袭 AFC-6：不设独立内八字手势，上锁由 (a) 自动上锁 Auto_Armed_Check
 //           （翻转/大倾角 + 落地油门低位关机）+ (b) 已解锁且已着陆时再打外八字 toggle。
 //   实际遥控器通道反向时，互换对应轴的高/低判断即可。

@@ -122,6 +122,14 @@ void AFC7InitMotorCfgDefaults(TSHMMotorCfg* pCfg);
 bool AFC7InitMotorCfgToShm(void);
 
 /**
+ * @brief 分区5 导航控制指令清零 (A35 → M33，启动期一次性)
+ *        A35 启动/重启时把 navCmd 置零（u32CmdSeq=0），使 M33 复位后不读到
+ *        上个会话残留的 QGC 模式指令（SHM 在 DDR，复位不清）。
+ * @return true=已写入, false=SHM 未映射
+ */
+bool AFC7ClearNavCmdToShm(void);
+
+/**
  * @brief RC 通道校准缺省构造（恒等：min=1000/trim=1500/max=2000/dz=0/rev=0，CH1~CH8）。
  *        供 LoadUavConfig 的 RAM 主拷贝初始化与 AFC7UpdateRcCalibToShm 兜底共用。
  */

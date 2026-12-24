@@ -18,7 +18,6 @@
 #include "tim.h"
 #include <string.h> // memcpy 必须
 
-#include "AFCTestHarness.h" /* CalibTestStubWriteShm / CalibTestStubInjectArm (AFC7_CALIB_LOCAL_TEST 测试桩) */
 
 #include "AFCGlobalDef.h"
 #include "AFCGlobalVar.h"
@@ -36,8 +35,8 @@
 #include "MTF02.h"
 #include "MemsImuPro.h"   /* MemsLowPassFilterInit / MemsDataArbitrate */
 #include "MemsImuCalib.h" /* MemsImuCalibInit / MemsImuCalibStateMachineStep / MemsImuCalibSetCalib / GetPhase / GetFaultMask */
-#include "AFCTestTimePerformance.h" /* DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效) */
-#include "AFCTestCorrectObs.h" /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
+#include "AFCTestPerfObs.h" /* DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效) */
+#include "AFCTestCorrObs.h" /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
 #include "SimuAlgorithm.h"
 
 #include "FreeRTOS.h"
@@ -74,7 +73,7 @@ static uint64_t s_accumCycles = 0;
 static uint32_t s_cyclesPerUs = 0;
 
 /* ==========================================================================
- * DWT CYCCNT 周期埋点性能统计数组 (唯一定义点，索引见 AFCTestTimePerformance.h)
+ * DWT CYCCNT 周期埋点性能统计数组 (唯一定义点，索引见 AFCTestPerfObs.h)
  *   —— volatile 防止编译器优化删除计时代码；稳定运行后经 GDB 读取。
  *   —— 仅当 ICM42688/ICM20602/ARBITRATE_ETC_TEST_TIME_STUB 任一组开启时被写入；
  *      三个宏全关时连同符号整体被预处理器移除，Release 零足迹。
@@ -96,7 +95,7 @@ volatile uint8_t  g_u8RcProtocol = AFC7_RC_PROTO_SBUS;   /* 缺省 SBUS，与 AF
 volatile uint16_t g_u16UavId     = 0U;
 volatile uint32_t g_u32RunKey    = 0U;                   /* 运行密钥（A35 派生），配合 AFC7_PRODUCT_AUTH_CODE 做授权 */
 
-/* 正确性观察值数组（唯一定义点，索引见 AFCTestCorrectObs.h）
+/* 正确性观察值数组（唯一定义点，索引见 AFCTestCorrObs.h）
  *   —— 仅当 AFC7_DIAG_CORRECTNESS_OBS 开启时被写入，关闭时连同符号整体移除。 */
 #ifdef AFC7_DIAG_CORRECTNESS_OBS
 volatile uint32_t obs_corr[OBS_IDX_COUNT] = {0};
@@ -121,6 +120,12 @@ static osThreadId_t   xAlgorithmTaskHandle;
 
 bool g_bParamReadyFlag = false;
 
+/* 配置来源标志（设计准则：默认 vs A35，随 m33Status.u8ConfigSource 上行 QGC）。
+ * g_bSysParamsFromShm = 旋转+RC协议来自 A35；g_bRcCalibFromShm = RC 标校来自 A35。
+ * 声明须在 pushFastStateToA35SharedRam 之前（该函数引用它们）。 */
+static volatile bool g_bSysParamsFromShm = false;
+static volatile bool g_bRcCalibFromShm  = false;
+
 // 调试用本地仿真状态控制桩
 bool bIsHilSimulationMode(void)         { return true; }
 bool bIsA35CommandAvailable(void)       { return false; }
@@ -142,7 +147,16 @@ void pushFastStateToA35SharedRam(uint64_t time_us) {
     navData.sysHealthStatus.bits.bArmedEnable   = midState.bArmed ? 1U : 0U;
     navData.sysHealthStatus.bits.bLandComplete  = midState.bLandComplete ? 1U : 0U;
     navData.sysHealthStatus.bits.bMotorCfgValid = g_bMotorFromShm ? 1U : 0U;
+    navData.sysHealthStatus.bits.bRcSeNotInit   = AfcMotionCtrlLayerGetRcSeNotInit() ? 1U : 0U;
     navData.u16MotorCalibMask                  = g_u16MotorCalibMask;
+    navData.u8FlyMode                          = midState.u8FlyMode;   /* 模式回显 QGC */
+
+    /* 配置来源位图（AFC7_CFGSRC_*）：bit=1 该配置来自 A35，0=板级默认。上行 QGC 显示。 */
+    uint8_t cfgSrc = 0U;
+    if (g_bMotorFromShm)    cfgSrc |= AFC7_CFGSRC_MOTOR;
+    if (g_bRcCalibFromShm)  cfgSrc |= AFC7_CFGSRC_RC;
+    if (g_bSysParamsFromShm) cfgSrc |= AFC7_CFGSRC_ROT;
+    navData.u8ConfigSource = cfgSrc;
 
     UpdateM33StatusToShm(&navData);
 }
@@ -323,12 +337,16 @@ TImuData g_DownsampledImu = {0};
  * GDB/OpenOCD 直读：g_sensCapMaxGapUs 应恒 ≈2~3ms、g_sensCapStallCnt 应恒 0。
  * 阈值 10ms：正常 1ms 基拍 + 2kHz 中断抢占的抖动远达不到，>10ms 必为真停摆。 */
 #define SENS_CAP_STALL_GAP_US   10000U
+#ifdef AFC7_OBS_SCEN_SENSCAP
 volatile uint32_t g_sensCapMaxGapUs = 0;   /* 相邻两次 SensCap 调度间隔峰值 (us) */
 volatile uint32_t g_sensCapStallCnt = 0;   /* 间隔 >10ms 的停摆次数（应恒 0） */
 static uint64_t s_lastSensCapUs = 0;
+#endif
 
 /* 前向声明：IPC 动作指令消费 (定义于本文件后部，读分区9 actionReq) */
 static void ProcessIpcActionReq(void);
+/* 前向声明：A35 晚起时周期补读系统参数（定义于本文件后部，SensCap 任务内调用） */
+static void SysParamsReloadFromShmIfNeeded(void);
 
 void Task_AFCSensorCaptureEngine(void *argument)
 {
@@ -343,6 +361,7 @@ void Task_AFCSensorCaptureEngine(void *argument)
 
         uint64_t u64QueryUs = GetM33StampTimeUs(); /* 保留：GetM33StampTimeUs() 有刷新时基的副作用 */
 
+#ifdef AFC7_OBS_SCEN_SENSCAP
         /* 停摆观测：相邻两次调度间隔峰值 + 超阈值计数（根因修复后的长跑验证依据） */
         {
             uint64_t gapUs = u64QueryUs - s_lastSensCapUs;
@@ -354,19 +373,12 @@ void Task_AFCSensorCaptureEngine(void *argument)
                 g_sensCapStallCnt++;
             }
         }
+#endif
 
         /* 推进标校飞行阶段状态机 (STANDBY → ARMING 高频采陀螺零偏 → ARMED 放行解锁)。
          * 解锁/上锁请求由运动控制层 50Hz 慢环经 MemsImuCalibSetArmRequest 统一写入
          * (QGC + RC 手势 + 失控三源仲裁)，本任务仅 1kHz 消费推进状态机。
          * 关中断保护：内部 ResetGyro 的 memset 会与 2kHz 中断对 gyroCalib 的读写竞争。 */
-#ifdef AFC7_CALIB_LOCAL_TEST
-        {
-            uint8_t stubArm = CalibTestStubInjectArm();
-            if (stubArm != AFC7_ARMCMD_NONE) {
-                MemsImuCalibSetArmRequest(stubArm);   /* 测试桩注入覆盖统一请求 */
-            }
-        }
-#endif
         {
             uint32_t primask = __get_PRIMASK();
             __disable_irq();
@@ -401,7 +413,8 @@ void Task_AFCSensorCaptureEngine(void *argument)
         /* IPC 动作指令消费 (分区9 actionReq)：A35 下行 GPS 卫星上报使能等慢速指令，10Hz 轮询 */
         if ((u32CurrentTick % 100U) == 0U) {
             ProcessIpcActionReq();
-            motorReloadFromShmIfNeeded();   /* 冷上电 A35 晚于 M33 写分区1 电机配置：首次读到后补初始化 */
+            motorReloadFromShmIfNeeded();       /* 冷上电 A35 晚于 M33 写分区1 电机配置：首次读到后补初始化 */
+            SysParamsReloadFromShmIfNeeded();   /* 冷上电 A35 晚于 M33 写分区1 旋转/RC：首次读到后停止 */
             AFCNavAdapterPushGps();   /* GPS 速度/位置量测 → 路由（10Hz；SPSC 已修，不再停摆） */
         }
 
@@ -525,7 +538,7 @@ static void ReloadSysParamsFromShm(void)
     if (!SHMReadData(&hdr, &payload,
                      (volatile void *)&gp_AFC7ShmMap->sysStatePart.payload,
                      sizeof(payload))) {
-        return;   /* 无新一致快照，跳过 */
+        return;   /* 无新一致快照：A35 未推送，保持板级默认 */
     }
 
     g_u8BoardToBodyRotation = payload.sysParams.u8BoardToBodyRotation;
@@ -540,14 +553,25 @@ static void ReloadSysParamsFromShm(void)
         g_u8RcProtocol = proto;
     }
 
-    /* RC 通道校准：QGC 遥控器校准页下发。全 0（旧版 A35 未下发）回退恒等缺省。 */
+    /* RC 通道校准：QGC 遥控器校准页下发。有效（trim/max 非 0）则覆盖板级默认标校；
+     * 全 0（A35 未启动/旧版未下发）则保留启动期已加载的板级默认标校（RcLoadBoardDefaultCalib）。 */
     if (payload.rcCalib.ch[0].u16TrimUs != 0U && payload.rcCalib.ch[0].u16MaxUs != 0U) {
         RcSetCalib(&payload.rcCalib);
-    } else {
-        RcSetCalib(NULL);
+        g_bRcCalibFromShm = true;
     }
 
-    // g_u8BoardToBodyRotation = AFC7_ROTATION_YAW_90; /* 临时调试：强制 NONE，避免板→体安装旋转未下发导致的姿态角错误 */
+    /* A35 已推送系统参数（旋转 + RC 协议 + UAV ID），标记为 A35 来源 */
+    g_bSysParamsFromShm = true;
+}
+
+/* 冷上电时序兜底：A35 晚于 M33 启动时，启动期 ReloadSysParamsFromShm 读不到，
+ * 由 10Hz 慢任务周期补读，直到首次读到 A35 配置（旋转+RC 协议）后停止。 */
+static void SysParamsReloadFromShmIfNeeded(void)
+{
+    if (g_bSysParamsFromShm) {
+        return;
+    }
+    ReloadSysParamsFromShm();
 }
 
 /* ==========================================================================
@@ -666,8 +690,8 @@ static void ProcessIpcActionReq(void)
 
 /* ==========================================================================
 从 SHM 分区7 读取在线控制参数（速率稳定层 PID + 混控 + 运动控制层），版本变化时按门控
-原子载入速率稳定层/运动控制层本地副本。参数来源：A35/QGC 在线调参；本地调试由
-CtrlParamTestStubWriteShm 强制加载初始参数到 SHM 分区7 模拟下发。
+原子载入速率稳定层/运动控制层本地副本。参数来源：A35/QGC 在线调参；无 A35 时由
+AfcRateStabLayerInit/AfcMotionCtrlLayerInit 的内置缺省值兜底。
 分区7 载荷为定长字节缓冲（AFC_CTRL_PARAM_PAYLOAD_MAX）：float 参数区在前
 （TAfcCtrlParamShm），版本/门控元数据在固定偏移 AFC_CTRL_PARAM_META_OFFSET
 （见 Common/AFCControlParamDesc.h），故 MBD 增删 float 字段不挪动元数据偏移。
@@ -718,7 +742,7 @@ void MainLoopTask(void *argument)
 {
     (void)argument;
 
-    RcSetCalib(NULL);   /* RC 校准缺省恒等，分区1 有效校准则覆盖 */
+    RcSetCalib(NULL);            /* RC 校准初始恒等；initRc 会加载板级默认标校，分区1 有效校准则覆盖 */
 
     /* 启动期把控制参数描述表（名字→偏移/默认，MBD 工具链生成）写入 SHM 分区12，
      * 供 A35 启动读取后按偏移寻址分区7 字节缓冲，实现 A35 与控制结构体彻底解耦。
@@ -746,18 +770,11 @@ void MainLoopTask(void *argument)
     /* 标校补偿与陀螺动态零偏模块初始化 (回到 STANDBY，加计矩阵缺省单位阵) */
     MemsImuCalibInit();
 
-#ifdef AFC7_CALIB_LOCAL_TEST
-    CalibTestStubWriteShm();   /* 测试桩：先写标定参数到 SHM 分区9，模拟 A35 下发 */
-#endif
     /* 立即从 SHM 分区9 载入静态标定参数 (A35 标定引擎若已下发则覆盖缺省单位阵) */
     ReloadAccelCalibFromShm();
 
     /* 立即从 SHM 分区1 载入系统参数 (板→体旋转 + 遥控协议 + UAV ID) */
     ReloadSysParamsFromShm();
-
-#ifdef AFC7_CTRL_PARAM_LOCAL_TEST
-    CtrlParamTestStubWriteShm(); /* 测试桩：本地调试把默认控制参数强制加载到 SHM 分区7 */
-#endif
 
     InitAFCSensorRingBuff(g_eCurrentRunMode);
 
@@ -874,7 +891,9 @@ void AFCTaskInit(void)
     }
 }
 
-/* 1. 全局观测数组（纯只读，绝对不会触发防火墙） */
+/* 1. 全局观测数组（纯只读，绝对不会触发防火墙；仅 AFC7_OBS_SCEN_CLK 开启时存在。
+ *    注意 RunClockDiag 当前未被调用（AngularVelocityCtrlLoop 内已注释），属死代码，可整体删除） */
+#ifdef AFC7_OBS_SCEN_CLK
 volatile uint32_t obs_clk[11] = {0};
 
 /* 2. 观测函数，纯读操作，无分支 */
@@ -882,7 +901,7 @@ void RunClockDiag(void) {
     // A. 抓取 DWT 两次调用的周期差 (验证当前是否还是 1.13ms 的超长延迟)
     static uint32_t last_dwt = 0;
     uint32_t current_dwt = DWT->CYCCNT;
-    obs_clk[0] = current_dwt - last_dwt; 
+    obs_clk[0] = current_dwt - last_dwt;
     last_dwt = current_dwt;
 
     // B. 读 RCC XBAR 裸寄存器，看 A35 到底给 SPI 分配了什么时钟源
@@ -894,17 +913,18 @@ void RunClockDiag(void) {
     obs_clk[4] = RCC->OCENSETR;       // 振荡器使能状态 (Oscillator Enable Set)
 
     // D. 读 SPI 真实控制寄存器，看我们配置的预分频系数是否生效
-    obs_clk[5] = SPI1->CFG1; 
-    obs_clk[6] = SPI4->CFG1; 
+    obs_clk[5] = SPI1->CFG1;
+    obs_clk[6] = SPI4->CFG1;
 
     // E. 读 APB1 频率 (确认 CPU/TIM 的 400MHz 基准仍然正常)
-    obs_clk[7] = HAL_RCC_GetFreq(RCC_CLOCKTYPE_ICN_APB1); 
+    obs_clk[7] = HAL_RCC_GetFreq(RCC_CLOCKTYPE_ICN_APB1);
 
     obs_clk[8]++;
-    
+
     obs_clk[9] = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI4_5);
     obs_clk[10] = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI1);
 }
+#endif /* AFC7_OBS_SCEN_CLK */
 
 // 速率稳定层：角速度控制回路 (运行于 TIM12 2kHz 中断)
 void AngularVelocityCtrlLoop(void)
@@ -985,7 +1005,7 @@ void AngularVelocityCtrlLoop(void)
         }
     }
 
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
     /* 正确性观察值落盘（volatile 直写，GDB 直读；仅观测，不改业务流） */
     obs_corr[OBS_IDX_LOOP_CNT]++;
     obs_corr[OBS_IDX_ARB_RESULT]     = (uint32_t)arbResult;

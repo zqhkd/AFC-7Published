@@ -83,6 +83,9 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
 /* 读取运动控制层观测状态（后台任务上下文） */
 void AfcMotionCtrlLayerGetState(TAfcMotionCtrlState *out);
 
+/* CH6 SE 开机未回低档（RC 已连接但模式开关尚未初始化，供 QGC 告警与观测） */
+bool AfcMotionCtrlLayerGetRcSeNotInit(void);
+
 /* 在线参数更新（由运动控制层任务在检测到 SHM 分区 7 参数版本变化后调用） */
 void AfcMotionCtrlLayerUpdateParam(const TAfcMotionCtrlParam *newParam);
 

@@ -29,14 +29,11 @@ extern "C" {
  * ========================================================================= */
 extern bool g_bUsedOfRc;        /* RC 驱动可用标志 (initRc 后置 true) */
 
-/* 诊断观察变量（GDB/Live Watch 直读，判定 RX 是否有数据/是否刷新） */
-extern volatile uint32_t g_rcIsrCnt;      /* USART3 IDLE 中断进入次数 */
-extern volatile uint32_t g_rcByteCnt;     /* DMA 累计接收字节数 */
-extern volatile uint16_t g_rcFrameCnt;    /* 有效帧累计 */
-extern volatile uint8_t  g_RcDbgRaw[64];  /* 最近一帧原始字节 */
-extern volatile uint16_t g_RcDbgRawLen;   /* 最近一帧字节数 */
+/* 诊断观察变量声明已统一归集到 AFCTestCorrObs.h（AFC7_OBS_SCEN_RC_UART 门控）；
+ * 此处仅保留生产数据。 */
 extern volatile uint16_t g_rcChUs[16];    /* 最近一帧 16 通道【原始】us 值（标校后值经 RcGetCalibratedUs 输出，供控制层消费） */
 extern volatile bool     g_bRcFailsafe;   /* 最近一帧失控/信号丢失标志 (SBUS flags bit2/bit3) */
+extern volatile uint16_t g_rcFrameCnt;    /* 本 boot 有效帧累计（控制权仲裁的帧新鲜度看门狗用） */
 
 /* =========================================================================
  * 三大公开接口 (对齐 AFCGpsCom.c 的 initGps/ProGpsComRcvIRQ 范式)
@@ -67,6 +64,7 @@ void    ProRcComRcvIRQ(void);
  * ========================================================================= */
 uint16_t RcCalibrateUs(const TRcChCalib *c, uint16_t rawUs); /* 单通道：原始 us → canonical us（反向→死区→行程映射，min→1000/max→2000） */
 void     RcSetCalib(const TRcCalib *pCalib);                 /* 装载标校参数（NULL=恒等缺省） */
+void     RcLoadBoardDefaultCalib(void);                      /* 装载板级默认标校（A35 未启动时兜底，逻辑方向正确，精度可有偏差） */
 void     RcGetCalibratedUs(uint16_t out[16]);                /* 读 g_rcChUs（原始）→ 标校后 us 输出（CH1~8 标校，CH9~16 直通），供控制层消费 */
 
 #ifdef __cplusplus

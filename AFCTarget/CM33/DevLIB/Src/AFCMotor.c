@@ -17,16 +17,20 @@
 #include "AFCMotor.h"
 #include "tim.h"           /* htim1/htim2/htim8 —— 展开 AFC7_MOTOR_TIM_CH_TABLE 用 */
 #include "AFCSHMComm.h"    /* gp_AFC7ShmMap + SHMReadData —— 分区1 机架电机配置读取 */
+#include "AFC7BoardDefaults.h"  /* Afc7MotorCfgBoardDefaults —— 无 SHM 时的板级默认混控配置 */
 #include "AFCShmCommon.h"  /* shmWriteGlobalFault / MODULE_ID_MOTOR / FAULT_CODE_* —— 全局故障上报 */
 #include "stm32mp2xx.h"    /* __get_PRIMASK / __disable_irq / __set_PRIMASK —— 测试请求写临界区 */
 #include <string.h>
+#include "AFCTestCorrObs.h"  /* 排故场景观测开关 AFC7_OBS_SCEN_MOTOR */
 
 extern uint64_t GetM33StampTimeUs(void);   /* 定义于 AFCTask.c（DWT 硬时标）：电机测试请求超时判定用 */
 
-/* ======================= 内部诊断（GDB/Live Watch 直读） ======================= */
+/* ======================= 内部诊断（GDB/Live Watch 直读；仅 AFC7_OBS_SCEN_MOTOR 开启时存在） ======================= */
+#ifdef AFC7_OBS_SCEN_MOTOR
 volatile uint32_t g_motorSendCnt = 0;     /* setMotorVal 实际落盘次数 */
 volatile uint32_t g_initMotorFailCnt = 0; /* initMotor 失败累计 */
 volatile uint32_t g_dshotIrqCnt = 0U;     /* DShot 单次 DMA 已发帧计数（dshotStartDma 每次成功启动 +1，Live-Watch 观测） */
+#endif
 
 /* ======================= 内部状态 ======================= */
 static MotorInstance_t s_instances[MOTOR_CH_MAX];
@@ -80,17 +84,13 @@ typedef struct {
 static DShotCh_t s_dshot[MOTOR_DSHOT_DMA_CH_MAX];
 
 /* DCACHE 按地址段 clean（写回 CPU 脏行到 DDR，供 DMA 读取最新缓冲）。
- * CACHECMD=0b001=clean(write-back)；命令编码 000=无/001=clean/010=invalidate/011=clean+invalidate */
+ * 【排故】旧实现 while(SR.BUSYF) 无超时死等：DCache 命令一旦 BUSYF 不回落（与 GPS/RC
+ * IDLE 中断的 Invalidate 命令竞争 CMD 寄存器时可能发生），2kHz 中断就被卡死 → 看门狗复位整机。
+ * 症状：电机转动/回 0 瞬间整机崩溃重启。改用 Common 的 AFC_DcacheCleanRange：
+ * 带 FCR 清尾 + DWT 绝对死线超时，与 GPS/RC 的 AFC_DcacheInvalidateRange 同源、行为一致。 */
 static void motorDcacheCleanRange(uint32_t start, uint32_t end)
 {
-    DCACHE_NS->CMDRSADDRR = start;
-    DCACHE_NS->CMDREADDRR = end;
-    uint32_t cr = DCACHE_NS->CR;
-    cr &= ~DCACHE_CR_CACHECMD;
-    cr |= (0x1UL << DCACHE_CR_CACHECMD_Pos);   /* clean */
-    DCACHE_NS->CR = cr;
-    DCACHE_NS->CR |= DCACHE_CR_STARTCMD;
-    while ((DCACHE_NS->SR & DCACHE_SR_BUSYF) != 0U) { }
+    AFC_DcacheCleanRange(start, end);
 }
 
 /* 定时器 → DShot 通道槽位基索引（TIM1→0，TIM2→4；其它不支持 DShot → -1） */
@@ -204,7 +204,9 @@ static MotorInstance_t *motorFindInstance(TIM_HandleTypeDef *htim, uint32_t timC
 /* 全局故障上报：累加失败计数 + 写入 SHM 全局故障队列 */
 static void motorReportFault(uint8_t ch, uint8_t faultCode, const char *szMsg)
 {
+#ifdef AFC7_OBS_SCEN_MOTOR
     g_initMotorFailCnt++;
+#endif
     /* 【排故】暂时注释 SHM 上报，隔离 shmWriteGlobalFault 是否为异常根因；
      *   验证无误后再恢复下面这一行。 */
     (void)ch; (void)faultCode; (void)szMsg;
@@ -519,7 +521,9 @@ static void dshotStartDma(DShotCh_t *dc)
 
     uint32_t ccrAddr = (uint32_t)(&dc->htim->Instance->CCR1 + (dc->timCh >> 2U));
     if (HAL_DMA_Start(&dc->hdma, (uint32_t)dc->buf, ccrAddr, MOTOR_DSHOT_DMA_LEN * 4U) == HAL_OK) {
+#ifdef AFC7_OBS_SCEN_MOTOR
         g_dshotIrqCnt++;   /* 重定义为「已发帧计数」 */
+#endif
     }
 }
 
@@ -782,7 +786,9 @@ void setMotorVal(uint8_t actuator, float val)
     inst->curVal = val;
     inst->bRawThrottle = false;   /* 正常油门覆盖特殊指令 */
     inst->ops->set(inst->htim, inst->timCh, val);
+#ifdef AFC7_OBS_SCEN_MOTOR
     g_motorSendCnt++;
+#endif
 }
 
 float getMotorVal(uint8_t actuator)
@@ -859,6 +865,7 @@ void motorDshotSendCmd(uint8_t actuator, uint16_t cmd)
 volatile bool g_bMotorFromShm = false;
 volatile uint16_t g_u16MotorCalibMask = 0;   /* 电调/舵机标校掩码（bit i=1 已标校/无需标校） */
 static TSHMMotorCfg s_motorCfg;
+static bool s_bMotorInited = false;          /* 电机是否已初始化过：运行时禁止二次 init（deinit+reinit 与 2kHz DShot DMA 竞态） */
 
 /* 单条机架输出配置 → initMotor 分派：CUSTOM 类型带缺省兜底（未标校=0 → 默认值），固定类型直接查表。
  * actuator 为逻辑执行器编号，物理通道由 initMotor 内部经 s_actuatorPhysCh[actuator] 解析。 */
@@ -917,51 +924,64 @@ void readMotorFromShm(void)
     TEnvelopeHeader     hdr;
     TSHMSysStatePayload payload;
 
-    /* 缺省映射：无 SHM（M33 独立调试）用 AFC7BoardConfig.h 缺省表；actuator 12..15 未用兜底恒等 */
+    /* 【设计准则】先加载板级默认混控配置（逻辑正确、可直接飞），A35 推送 SHM 后覆盖。
+     * 默认「逻辑编号→物理通道」映射 = 恒等（AFC7_MOTOR_DEFAULT_PHYS_CH_TABLE）；
+     * actuator 12..15 未用兜底恒等。 */
+    Afc7MotorCfgBoardDefaults(&s_motorCfg);
     for (uint8_t i = 0U; i < MOTOR_CH_MAX; i++) {
         s_actuatorPhysCh[i] = (i < AFC7_MOTOR_NUM_MAX) ? s_defaultPhysCh[i] : i;
     }
 
     g_bMotorFromShm = false;
     g_u16MotorCalibMask = 0;
+
+    /* A35 已启动并推送有效机架配置（u8MotorCount 非 0 且不超上限）则覆盖板级默认 */
     if (SHMReadData(&hdr, &payload,
                     (volatile void *)&gp_AFC7ShmMap->sysStatePart.payload,
                     sizeof(payload))) {
-        s_motorCfg = payload.motorCfg;
-        g_bMotorFromShm = true;
-
-        uint8_t cnt = s_motorCfg.u8MotorCount;
-        if (cnt > AFC7_MOTOR_NUM_MAX) {
-            cnt = AFC7_MOTOR_NUM_MAX;
+        if (payload.motorCfg.u8MotorCount != 0U &&
+            payload.motorCfg.u8MotorCount <= AFC7_MOTOR_NUM_MAX) {
+            s_motorCfg = payload.motorCfg;
+            g_bMotorFromShm = true;
         }
-        /* 纯读：只缓存机架配置 + 建「逻辑编号→物理通道」映射 + 算标校掩码，不初始化电机。
-         * 初始化统一由 InitializeModel → bInitMotorAllFromCfg 完成。 */
-        for (uint8_t i = 0U; i < cnt; i++) {
-            uint8_t physCh = s_motorCfg.motor[i].u8PhysCh;
-            if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-                motorReportFault(i, FAULT_CODE_PARAM_INVALID, "物理通道索引越界");
-                continue;   /* 非法配置：不更新映射，标校位保持 0 */
-            }
-            s_actuatorPhysCh[i] = physCh;   /* 逻辑执行器编号 i → 物理通道 physCh */
-            if (motorIsCalibrated(&s_motorCfg.motor[i])) {
-                g_u16MotorCalibMask |= (1U << i);
-            }
+    }
+
+    /* 纯读：建「逻辑编号→物理通道」映射 + 算标校掩码（默认与 SHM 配置都执行），不初始化电机。
+     * 初始化统一由 InitializeModel → bInitMotorAllFromCfg 完成。 */
+    uint8_t cnt = s_motorCfg.u8MotorCount;
+    if (cnt > AFC7_MOTOR_NUM_MAX) {
+        cnt = AFC7_MOTOR_NUM_MAX;
+    }
+    for (uint8_t i = 0U; i < cnt; i++) {
+        uint8_t physCh = s_motorCfg.motor[i].u8PhysCh;
+        if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
+            motorReportFault(i, FAULT_CODE_PARAM_INVALID, "物理通道索引越界");
+            continue;   /* 非法配置：不更新映射，标校位保持 0 */
+        }
+        s_actuatorPhysCh[i] = physCh;   /* 逻辑执行器编号 i → 物理通道 physCh */
+        if (motorIsCalibrated(&s_motorCfg.motor[i])) {
+            g_u16MotorCalibMask |= (1U << i);
         }
     }
 }
 
 bool bInitMotorAllFromCfg(void)
 {
-    if (!g_bMotorFromShm) {
-        return false;   /* 无 SHM 机架配置：未执行任何初始化 */
+    /* 电机只初始化一次：启动期（板级默认或 A35 配置）初始化后，运行时不再二次 init。
+     * 运行时 deinit+reinit 会与 2kHz 环 dshotSet 的 DMA 发帧竞态，导致 DShot 通道被搞坏
+     * （现象：debug 慢能转、release 快不转）。QGC 改配置本就须重启 M33 生效。 */
+    if (s_bMotorInited) {
+        return true;
     }
+    s_bMotorInited = true;
 
+    /* 无 SHM 时 readMotorFromShm 已填板级默认混控，这里照常初始化，绝不因无 SHM 跳过。 */
     bool bAllOk = true;
     uint8_t cnt = s_motorCfg.u8MotorCount;
     if (cnt > AFC7_MOTOR_NUM_MAX) {
         cnt = AFC7_MOTOR_NUM_MAX;
     }
-    /* 按 QGC 机架配置（编号→物理通道 + 功能配置 u8Motor + 协议 + 参数缺省兜底）逐通道初始化。
+    /* 按机架配置（编号→物理通道 + 功能配置 u8Motor + 协议 + 参数缺省兜底）逐通道初始化。
      * u8Motor==0(未使用) 的通道跳过初始化（不绑定定时器/不上电输出）。
      * 物理通道越界已在 readMotorFromShm 拦截；此处仍防御性重检一次，避免读到非法映射。
      * 初始化可覆盖：initMotor 内部先 deinit 再重绑，即使此前已初始化也以本次调用为准。 */
@@ -992,8 +1012,10 @@ bool bInitMotorAllFromCfg(void)
  * ========================================================================= */
 bool motorReloadFromShmIfNeeded(void)
 {
-    if (g_bMotorFromShm) {
-        return true;   /* 已加载：配置改动需重启 M33 生效，运行期不重读/不重初始化 */
+    /* 电机一旦初始化过（板级默认或 A35 配置），本拍起不再重读/重初始化：
+     * 运行时 reinit 会与 2kHz DShot DMA 竞态；A35 配置差异留到下次重启生效。 */
+    if (g_bMotorFromShm || s_bMotorInited) {
+        return true;
     }
 
     readMotorFromShm();

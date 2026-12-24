@@ -12,8 +12,8 @@
 #pragma GCC optimize ("O2")
 
 #include "MemsImuPro.h"
-#include "AFCTestTimePerformance.h"   /* perf_stats / PERF_START / PERF_END 埋点基础设施 */
-#include "AFCTestCorrectObs.h"        /* obs_corr 正确性观察值 (滤波 NaN/Inf 计数) */
+#include "AFCTestPerfObs.h"   /* perf_stats / PERF_START / PERF_END 埋点基础设施 */
+#include "AFCTestCorrObs.h"        /* obs_corr 正确性观察值 (滤波 NaN/Inf 计数) */
 #include <string.h>          /* memcpy */
 
 #ifdef ARBITRATE_ETC_TEST_TIME_STUB
@@ -216,7 +216,7 @@ void MemsLowPassFilter6Axis(EMemsImuId imuId, const float gyroIn[3], const float
     accOut[1] = MemsBiquadApply(&accF[1], accIn[1]);
     accOut[2] = MemsBiquadApply(&accF[2], accIn[2]);
 
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
     /* 滤波输出 NaN/Inf 检测：Biquad 系数发散时输出非有限值，应恒为 0 (仅观测，不改业务流) */
     {
         bool isNonFinite = false;

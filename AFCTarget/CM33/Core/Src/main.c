@@ -50,7 +50,6 @@
 #undef  __GLOBAL_VAR_FIRST_USE__
 
 #include "AFCTask.h"
-#include "AFCTestHarness.h"
 #include "ACGCommonAPI.h"
 #include "AFCMotor.h"   /* readMotorFromShm / bInitMotorAllFromCfg / motorDshotSendCmd 等执行器统一抽象层 */
 
@@ -98,6 +97,10 @@ extern void CheckShmPartitionSizes(void);
 /* USER CODE BEGIN 0 */
 uint32_t testFreq[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
+/* 复位原因捕获：main 入口读 RCC->HWRSTSCLRR 原样存此，供 GDB 观测，判定本次"整机重启"
+ * 到底是供电跌落还是看门狗/软件复位。位含义（见 main() 顶部注释）。 */
+volatile uint32_t g_u32BootResetCause = 0;
+
 /* USER CODE END 0 */
 
 /**
@@ -110,6 +113,16 @@ int main(void)
 #ifdef __AFC7_DEBUG_MODE__
   __asm volatile ("bkpt #0");
 #endif
+  /* 复位原因捕获（须在 HAL_Init 之前、任何清标志动作之前读，读后保持不清除）。
+   * RCC->HWRSTSCLRR 位定义：
+   *   bit0  PORRSTF   上电/PDR 复位（整板断电重上电）
+   *   bit1  BORRSTF   掉电复位（Brown-Out，供电电压跌落）★电源问题
+   *   bit2  PADRSTF   外部 NRST 复位（复位按键/调试器）
+   *   bit4  VCORERSTF VDDCORE 核压跌落复位 ★电源问题
+   *   bit5  SYSC1RSTF CPU1(A35) 系统复位
+   *   bit6  SYSC2RSTF CPU2(M33) 系统复位（A35 重载 M33 或 M33 自复位）
+   *   bit7~11 IWDG1~5SYSRSTF 独立看门狗复位 ★M33 卡死被看门狗复位 */
+  g_u32BootResetCause = RCC->HWRSTSCLRR;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -126,11 +139,11 @@ int main(void)
 
   HAL_ICACHE_Enable();          // 20261014 开启指令缓存
 
-  /* 2026-11-22：暂时关闭 DCACHE。
-   * 根因：SHM 区(VIRTIO_SHMEM 0x812F8xxx)上的 SHM_DCACHE_CLEAN 命令 CMDENDF 永不置位，
-   * 每次写 SHM 都空等 1ms 超时、数据未刷回 DDR，导致 A35/GDB 读到旧值(表现为 GPS SHM 冻结)。
-   * 关 DCACHE 后 SHM 直写 DDR、天然一致，代价是内环变慢(见 memory: 关 DCACHE 时 ~263μs 超预算)。
-   * 后续正确修法：将 SHM 区配成 non-cacheable(MPU 或 RIF)，再重新开 DCACHE。 */
+  /* DCACHE 已开(2026-10-25 c07949e0 起，内环 8× 提速)；MPU 关(DACCVIOL，见 memory)。
+   * SHM 区(VIRTIO_SHMEM 0x812F8000)是 RISAF/RIF 保护段，其上 DCACHE 维护命令 CMDENDF 永不置位，
+   * 故 SHM 一致性走 AFCSHMTransfer.h 的空操作(跨核靠高频换行写回"碰巧成立"，脆弱但已过验收)；
+   * 正确修法 = A35 设备树把 ipc_shmem 配 non-cacheable。DShot/GPS/RC/MTF02 等普通 DDR 缓冲
+   * 仍走 AFC_Dcache*Range 做真实 clean/invalidate。 */
   AFC7_DCache_Enable();         // 开启数据缓存
 
   AFC7_Hardware_Clock_Gating_On();
@@ -180,12 +193,6 @@ int main(void)
  // 在M33启动阶段、任何滤波器调用之前，必须先清零高速数据区，确保滤波器状态和类型初始化为零
   AFC_M33FastBssInit();
 
-// 暴力测试：详见\doc下md文档《AFC-7 异构双核共享存储架构设计与测试验证实施报告》
-// 取消下一行注释即可切入测试桩 (模块: AFCTestHarness.c/.h)
-//#define A35M33SHAREMEMTEST
-#ifdef A35M33SHAREMEMTEST
-  AFCTestHarnessRun(AFC_TEST_EVENT_STREAM); // 1:单次接收 2:单次发送 3:高频接收 4:高频发送 5:事件流压测
-#else
   FUNC_DEF_ID(main); // 直接填本函数名
   OutSysRunPID(CURRENT_FILE_NO, RUNPID_FID_GEN(), USER_INIT_HAL);
   // 系统时钟已配置、外设已就绪：启动前做一次共享内存分区尺寸校验，结果经调试串口打印
@@ -207,7 +214,6 @@ int main(void)
    /* USER CODE BEGIN 3 */
    
   /* 调度启动后永不执行，删除旧裸机循环 */
-#endif
    /* USER CODE END 3 */
 }
 

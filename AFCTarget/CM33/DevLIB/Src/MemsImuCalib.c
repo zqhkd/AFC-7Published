@@ -26,7 +26,7 @@ static inline bool MemsIsIdentityScale3x3(const float scale[9])
 static MemsImuCompCtx s_ctx[MEMS_IMU_COUNT];
 
 /* 飞行阶段：调度任务（1kHz）写、极速中断（2kHz）读，故标记 volatile */
-static volatile EMemsCalibPhase s_phase = MEMS_CALIB_PHASE_STANDBY;
+static volatile EMemsCalibPhase s_phase = PHASE_STANDBY;
 static uint32_t s_armingStepCount = 0U;   /* ARMING 阶段步数计数 (1kHz 调度，超时判失败) */
 
 /* 统一解锁/上锁请求（供标校状态机消费）：由运动控制层 50Hz 慢环经 MemsImuCalibSetArmRequest
@@ -129,7 +129,23 @@ void MemsGyroDynamicBiasUpdate(MemsGyroBiasCalibState *pState, const float gyro[
         for (i = 0U; i < MEMS_CALIB_AXIS_COUNT; i++) {
             pState->bias[i] = pState->sum[i] / n;
         }
-        pState->bComplete = true;
+        /* 零偏量级门控：静止但锁存零偏绝对值超限 → 器件异常，判故障而非照常锁存 */
+        bool bBiasSane = true;
+        for (i = 0U; i < MEMS_CALIB_AXIS_COUNT; i++) {
+            if ((pState->bias[i] > MEMS_CALIB_GYRO_BIAS_MAX_RAD_S) ||
+                (pState->bias[i] < -MEMS_CALIB_GYRO_BIAS_MAX_RAD_S)) {
+                bBiasSane = false;
+                break;
+            }
+        }
+        if (bBiasSane) {
+            pState->bComplete = true;
+        } else {
+            for (i = 0U; i < MEMS_CALIB_AXIS_COUNT; i++) {
+                pState->bias[i] = 0.0f;
+            }
+            pState->bFault = true;   /* 静止但零偏量级异常：判定该器件陀螺异常 */
+        }
     } else {
         /* 超差（未静止）：窗口重置重来，等待真正静止 */
         pState->sampleCount = 0U;
@@ -170,7 +186,7 @@ void MemsImuCalibInit(void)
         pCtx->varTol                  = MEMS_CALIB_GYRO_VAR_TOL;   /* 逐器件可配置收敛阈值 (SHM 下发前缺省) */
     }
 
-    s_phase = MEMS_CALIB_PHASE_STANDBY;
+    s_phase = PHASE_STANDBY;
     s_armRequest = AFC7_ARMCMD_NONE;
 }
 
@@ -211,18 +227,18 @@ void MemsImuCalibStateMachineStep(void)
     uint8_t id;
 
     switch (s_phase) {
-        case MEMS_CALIB_PHASE_STANDBY:
+        case PHASE_STANDBY:
             if (s_armRequest == AFC7_ARMCMD_ARM) {
                 /* 收到解锁请求：进入拦截态，重置两路陀螺零偏窗口，开始高频采样 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
                 }
                 s_armingStepCount = 0U;
-                s_phase = MEMS_CALIB_PHASE_ARMING;
+                s_phase = PHASE_ARMING;
             }
             break;
 
-        case MEMS_CALIB_PHASE_ARMING:
+        case PHASE_ARMING:
             s_armingStepCount++;
             if (MemsImuCalibIsGyroReady()) {
                 /* 在场 IMU 的陀螺零偏均收敛：锁存动态零偏，放行解锁 */
@@ -231,43 +247,43 @@ void MemsImuCalibStateMachineStep(void)
                     s_ctx[id].gyroBias[1] = s_ctx[id].gyroCalib.bias[1];
                     s_ctx[id].gyroBias[2] = s_ctx[id].gyroCalib.bias[2];
                 }
-                s_phase = MEMS_CALIB_PHASE_ARMED;
+                s_phase = PHASE_ARMED;
             } else if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 拦截途中撤回解锁请求：退回待机 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
                 }
-                s_phase = MEMS_CALIB_PHASE_STANDBY;
+                s_phase = PHASE_STANDBY;
             } else if ((s_armingStepCount > MEMS_CALIB_ARMING_TIMEOUT_STEPS) ||
                        MemsImuCalibIsGyroFault()) {
                 /* 陀螺零偏标定失败 (窗口重置超限或全局超时)：进入故障态，挂起主控待处理 */
-                s_phase = MEMS_CALIB_PHASE_FAULT;
+                s_phase = PHASE_FAULT;
             }
             break;
 
-        case MEMS_CALIB_PHASE_ARMED:
+        case PHASE_ARMED:
             if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 上锁：退回待机，重置窗口供下次解锁再校零 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
                 }
-                s_phase = MEMS_CALIB_PHASE_STANDBY;
+                s_phase = PHASE_STANDBY;
             }
             break;
 
-        case MEMS_CALIB_PHASE_FAULT:
+        case PHASE_FAULT:
             if (s_armRequest == AFC7_ARMCMD_DISARM) {
                 /* 标定失败仅能上锁复位退出，等待用户处理 */
                 for (id = 0U; id < MEMS_IMU_COUNT; id++) {
                     MemsImuCalibResetGyro(&s_ctx[id]);
                 }
                 s_armingStepCount = 0U;
-                s_phase = MEMS_CALIB_PHASE_STANDBY;
+                s_phase = PHASE_STANDBY;
             }
             break;
 
         default:
-            s_phase = MEMS_CALIB_PHASE_STANDBY;
+            s_phase = PHASE_STANDBY;
             break;
     }
 }
@@ -344,20 +360,20 @@ void MemsImuCalibCompensate(EMemsImuId id, const TImuData *pRaw, TImuData *pOut)
     MemsCompensate3Axis(acc, pCtx->accBias, (pCtx->bAccScaleIdentity) ? NULL : pCtx->accScale, corrAcc);
 
     /* 解锁拦截态：高频喂入原始陀螺，持续计算动态零偏（输出暂不扣零偏） */
-    if (phase == MEMS_CALIB_PHASE_ARMING) {
+    if (phase == PHASE_ARMING) {
         MemsGyroDynamicBiasUpdate(&pCtx->gyroCalib, gyro);
     }
 
     /* 陀螺补偿：scale 走 SHM 静态 3×3 矩阵（缺省单位阵）；仅解锁完成后扣动态零偏 */
 #ifdef AFC7_GYRO_SCALE_MATRIX
     MemsCompensate3Axis(gyro,
-                        (phase == MEMS_CALIB_PHASE_ARMED) ? pCtx->gyroBias : NULL,
+                        (phase == PHASE_ARMED) ? pCtx->gyroBias : NULL,
                         (pCtx->bGyroScaleIdentity) ? NULL : pCtx->gyroScale,
                         corrGyro);
 #endif
     /* 陀螺仅减零偏（betaflight/pixhawk 同源），不校 3×3 交叉耦合，省矩阵乘加开销 */
     MemsCompensate3Axis(gyro,
-                        (phase == MEMS_CALIB_PHASE_ARMED) ? pCtx->gyroBias : NULL,
+                        (phase == PHASE_ARMED) ? pCtx->gyroBias : NULL,
                         NULL,
                         corrGyro);
 

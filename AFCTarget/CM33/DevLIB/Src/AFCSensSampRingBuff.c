@@ -18,7 +18,7 @@
 #include "AFCSensSampRingBuff.h"
 #include "AFCSHMComm.h"      // gp_AFC7ShmMap / SHMWriteData / SHMReadData
 #include "M33RingBuff.h"        // 本地环形缓冲 (仅 M33 私有 SRAM)
-#include "AFCTestTimePerformance.h"      // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
+#include "AFCTestPerfObs.h"      // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
 #include "AFCGlobalVar.h"
 #include "AFCGpsCom.h"      // g_bUsedOfGps (GPS 驱动可用标志，供 ReadAndPush 门控)
 

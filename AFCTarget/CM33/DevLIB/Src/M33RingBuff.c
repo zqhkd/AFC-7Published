@@ -10,7 +10,7 @@
  * 公 众 号 ： 飞行控制与仿真
 *****************************************************************************/
 #include "M33RingBuff.h"
-#include "AFCTestTimePerformance.h"   // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
+#include "AFCTestPerfObs.h"   // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
 #include <string.h>
 
 #if defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_7EM__)

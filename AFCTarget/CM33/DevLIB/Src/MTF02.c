@@ -18,6 +18,7 @@
 #include "usart.h"          /* UART_HandleTypeDef / HAL */
 #include "AFCSHMComm.h"     /* gp_AFC7ShmMap / SHMWriteData（光流/测距上行分区3 sOptFlow） */
 #include <string.h>
+#include "AFCTestCorrObs.h"  /* 排故场景观测开关 AFC7_OBS_SCEN_MTF02 */
 
 /* 定义于 AFCTask.c：DWT 周期计数器合成的微秒级硬时标 */
 extern uint64_t GetM33StampTimeUs(void);
@@ -32,12 +33,14 @@ extern uint64_t GetM33StampTimeUs(void);
  * ========================================================================= */
 bool g_bUsedOfMTF02 = false;
 
+#ifdef AFC7_OBS_SCEN_MTF02
 volatile uint32_t g_mtf02IsrCnt    = 0;
 volatile uint32_t g_mtf02ByteCnt   = 0;
 volatile uint32_t g_mtf02FrameCnt  = 0;
 volatile uint32_t g_mtf02ChkErrCnt = 0;
 volatile uint8_t  g_mtf02DbgRaw[64];
 volatile uint16_t g_mtf02DbgRawLen = 0;
+#endif
 
 /* =========================================================================
  * 内部状态
@@ -159,7 +162,9 @@ static void MTF02_Commit(void)
 
     s_lastStampUs     = GetM33StampTimeUs();
     s_hasValidSample  = true;
+#ifdef AFC7_OBS_SCEN_MTF02
     g_mtf02FrameCnt++;
+#endif
 }
 
 /* =========================================================================
@@ -206,6 +211,7 @@ static void MTF02_ParseReceived(uint32_t len)
     /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
     AFC_DcacheInvalidateRange((uint32_t)s_mtf02RxBuf, (uint32_t)s_mtf02RxBuf + MTF02_MAX_RX_SIZE);
 
+#ifdef AFC7_OBS_SCEN_MTF02
     g_mtf02ByteCnt += len;   /* 诊断：累计 DMA 收到的字节数 */
 
     /* 诊断：快照本次突发原始字节，供 GDB/Live Watch 直读（判字节是否刷新） */
@@ -214,6 +220,7 @@ static void MTF02_ParseReceived(uint32_t len)
         g_mtf02DbgRaw[i] = s_mtf02RxBuf[i];
     }
     g_mtf02DbgRawLen = dlen;
+#endif
 
     /* HPDMA3 手动复位（禁止 HAL_UART_AbortReceive） */
     MTF02_UartAbortRxManual();
@@ -243,7 +250,9 @@ void ProMTF02ComRcvIRQ(void)
     UART_HandleTypeDef *huart = &MTF02Com;
     bool bClearOverFlag = true;
 
+#ifdef AFC7_OBS_SCEN_MTF02
     g_mtf02IsrCnt++;   /* 诊断：每次进入 UART4 中断计数 */
+#endif
 
     /* 1. 未初始化保护（热复位遗留中断）：关中断源防风暴，不碰 DMA */
     if ((huart->hdmarx == NULL) || (!g_bUsedOfMTF02)) {
@@ -285,7 +294,9 @@ void ProMTF02ComRcvIRQ(void)
         READ_REG(huart->Instance->ISR);
         READ_REG(huart->Instance->RDR);
         __HAL_UART_CLEAR_OREFLAG(huart);
+#ifdef AFC7_OBS_SCEN_MTF02
         g_mtf02ChkErrCnt++;
+#endif
     }
 }
 

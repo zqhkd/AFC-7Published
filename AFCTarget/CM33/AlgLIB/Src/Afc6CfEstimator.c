@@ -18,14 +18,20 @@
 #include <string.h>
 
 #define GRAVITY_MSS   9.80665f
+/* 加计模长门控（"总场"判据的加计等价）：模长≈g 时反解姿态才可信 */
+#define ACC_NORM_MIN_GATE   8.0f     /* 加计模长下限（m/s²，低于视为失重/自由落体，加计不可信） */
+#define ACC_NORM_MAX_GATE   12.0f    /* 加计模长上限（m/s²，高于视为剧烈振动/冲击，加计不可信） */
 #define PI_F          3.14159265358979f
 #define DEG_TO_RAD    0.017453292519943295f
 #define RAD_TO_DEG    57.29577951308232f
 
-/* 磁力计磁航向门控阈值（地球磁场总强度 0.25~0.65 Gauss，装机后按实测量标定） */
-#define MAG_MIN_GAUSS        0.20f    /* 磁矢量模长下门限（Gauss，低于视为无场/强干扰） */
-#define MAG_MAX_GAUSS        0.70f    /* 磁矢量模长上门限（Gauss，高于视为硬磁干扰） */
-#define MAG_MIN_HORIZ_GAUSS  0.05f    /* 水平磁分量下门限（避免近磁极/大倾角航向无意义） */
+/* 磁力计磁航向门控阈值（地球磁场总强度 0.25~0.65 Gauss，装机后按实测量标定）
+ * 门控以水平磁分量为主：航向只依赖水平分量，Z 轴硬磁偏置不污染水平航向判据。
+ * 总场仅作"无场/断线"下限检查，不再设上限（Z 硬磁偏置会虚抬总场模长）。
+ * TODO：尽快补硬磁(硬铁)偏置标定，标定后可恢复总场上限门控（见 §2.4.1）。 */
+#define MAG_MIN_GAUSS         0.20f   /* 总场下限（Gauss，低于视为无场/断线） */
+#define MAG_MAX_HORIZ_GAUSS   0.60f   /* 水平磁分量上限（Gauss，地磁水平≤~0.6，超限视为水平硬磁干扰） */
+#define MAG_MIN_HORIZ_GAUSS   0.05f   /* 水平磁分量下限（避免近磁极/大倾角航向无意义） */
 #define MAG_MAX_AGE_US       200000U  /* 磁力计量测最大有效年龄（200ms，50Hz 到达容忍丢帧） */
 
 /* GPS 速度互补门控阈值（水平速度 = 机体比力死算 + GPS 速度互补） */
@@ -108,7 +114,7 @@ static float MagTiltCompensatedHeading(const float mag[3], float roll, float pit
 {
     float mx = mag[0], my = mag[1], mz = mag[2];
 
-    /* 模长门控：总场与水平分量均须落在合理区间（硬磁干扰/近磁极航向不可信） */
+    /* 门控：水平磁分量为主（航向只依赖水平分量），总场仅作"无场"下限 */
     float len = sqrtf(mx * mx + my * my + mz * mz);
 
     float cr = cosf(roll),  sr = sinf(roll);
@@ -118,8 +124,9 @@ static float MagTiltCompensatedHeading(const float mag[3], float roll, float pit
     float magEast  = my * cr - mz * sr;                      /* 水平面东向分量 */
 
     float horizLen = sqrtf(magNorth * magNorth + magEast * magEast);
-    bool valid = (len >= MAG_MIN_GAUSS && len <= MAG_MAX_GAUSS)
-              && (horizLen >= MAG_MIN_HORIZ_GAUSS);
+    bool valid = (len >= MAG_MIN_GAUSS)                /* 总场下限：防断线/无场 */
+              && (horizLen >= MAG_MIN_HORIZ_GAUSS)     /* 水平分量下限：防近磁极 */
+              && (horizLen <= MAG_MAX_HORIZ_GAUSS);    /* 水平分量上限：防水平硬磁干扰 */
     if (pValid != NULL) *pValid = valid;
 
     if (!valid) return 0.0f;
@@ -166,7 +173,8 @@ static void CfReset(void)
 {
     s_rollRad   = 0.0f;
     s_pitchRad  = 0.0f;
-    s_yawRad    = 0.0f;
+    /* 航向 s_yawRad 不在此清零：航向为磁北绝对参考，解锁时保持连续、与目标航向锁定一致，
+     * 否则 reset 清航向 + 目标锁旧值 → 解锁瞬间大偏航误差 → 偏航环饱和（已修） */
     s_altM      = 0.0f;
     s_velZMps   = 0.0f;
     s_prevBaroAltM = 0.0f;
@@ -298,10 +306,20 @@ static void CfStep(uint64_t nowUs, TNavStateBus *pOutState)
     float accRollRad  = atan2f(-ay, -az);
     float accPitchRad = atan2f( ax, sqrtf(ay * ay + az * az));
 
+    /* 加计模长门控：模长≈g 时反解姿态才可信（自由落体/剧烈振动时退回纯陀螺积分） */
+    float accNorm  = sqrtf(ax * ax + ay * ay + az * az);
+    bool  accValid = (accNorm >= ACC_NORM_MIN_GATE) && (accNorm <= ACC_NORM_MAX_GATE);
+
     /* 陀螺积分 + 加速度计互补 */
     float k = s_bFastGround ? AFC6_CF_FAST_GROUND_GYRO_TRUST : s_gyroTrust;
-    s_rollRad  = k * (s_rollRad  + gx * dt) + (1.0f - k) * accRollRad;
-    s_pitchRad = k * (s_pitchRad + gy * dt) + (1.0f - k) * accPitchRad;
+    if (accValid) {
+        s_rollRad  = k * (s_rollRad  + gx * dt) + (1.0f - k) * accRollRad;
+        s_pitchRad = k * (s_pitchRad + gy * dt) + (1.0f - k) * accPitchRad;
+    } else {
+        /* 加计不可信：短期纯陀螺积分（roll/pitch 短期漂移小，长期由磁/气压/GPS 兜底） */
+        s_rollRad  = s_rollRad  + gx * dt;
+        s_pitchRad = s_pitchRad + gy * dt;
+    }
     /* 航向：陀螺积分 + 磁力计倾斜补偿互补（模长门控 + 新鲜度门控，异常退回纯陀螺） */
     s_yawRad = WrapPi(s_yawRad + gz * dt);
     if (s_magUpdated && s_hasMag) {

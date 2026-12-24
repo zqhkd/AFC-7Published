@@ -25,6 +25,7 @@
 /* ======================= 陀螺动态零偏缺省参数 ======================= */
 #define MEMS_CALIB_GYRO_WINDOW_SAMPLES  500U       /**< 目标样本数 (500 点 @2kHz ≈ 250ms) */
 #define MEMS_CALIB_GYRO_VAR_TOL         0.0025f    /**< 静止方差阈值 (rad/s)^2，即 0.05 rad/s 的方差 */
+#define MEMS_CALIB_GYRO_BIAS_MAX_RAD_S  0.20f      /**< 锁存零偏量级上限 (rad/s ≈ 11.5°/s)，超限判定器件异常 */
 #define MEMS_CALIB_GYRO_MAX_RESET       8U         /**< 窗口重置次数上限，超限判定该器件陀螺零偏标定失败 */
 #define MEMS_CALIB_ARMING_TIMEOUT_STEPS 3000U      /**< ARMING 阶段超时步数 (1kHz 调度 ≈ 3s)，兜底判失败 */
 
@@ -78,10 +79,10 @@ void MemsGyroDynamicBiasUpdate(MemsGyroBiasCalibState *pState, const float gyro[
 
 /** @brief 飞行阶段（标定补偿时机控制） */
 typedef enum {
-    MEMS_CALIB_PHASE_STANDBY = 0,  /**< 上电待机：仅加计补偿，陀螺零偏=0 */
-    MEMS_CALIB_PHASE_ARMING,       /**< 解锁拦截：高频采陀螺零偏，挂起主控 */
-    MEMS_CALIB_PHASE_ARMED,        /**< 解锁完成：全量补偿 */
-    MEMS_CALIB_PHASE_FAULT         /**< 陀螺零偏标定失败：挂起主控，等待上锁复位 */
+    PHASE_STANDBY = 0,  /**< 上电待机：仅加计补偿，陀螺零偏=0 */
+    PHASE_ARMING,       /**< 解锁拦截：高频采陀螺零偏，挂起主控 */
+    PHASE_ARMED,        /**< 解锁完成：全量补偿 */
+    PHASE_FAULT         /**< 陀螺零偏标定失败：挂起主控，等待上锁复位 */
 } EMemsCalibPhase;
 
 /** @brief 单路 IMU 补偿上下文（独立实例化） */

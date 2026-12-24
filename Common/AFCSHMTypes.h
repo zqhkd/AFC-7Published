@@ -150,12 +150,21 @@ typedef union {
         uint32_t bLimitThrottleUpper  : 1;
         uint32_t bMotorSlowStart      : 1;
         uint32_t bMotorCfgValid       : 1;   /* 机架电机配置已从 SHM 加载成功（QGC 可据此告警） */
-        uint32_t Reserved             : 2;
+        uint32_t bRcSeNotInit         : 1;   /* CH6 SE 模式开关开机未回低档（RC 已连但模式开关未初始化，QGC 告警） */
+        uint32_t Reserved             : 1;
         uint32_t iSbusErrNum          : 4;
         uint32_t iSdCardWriteErr      : 8;
         uint32_t iTaskOverTimeNo      : 8;
     } bits;
 } AFCSTATUS;
+
+// M33 配置来源位图 (u8ConfigSource，随 TM33StatusStru 上行 QGC)：
+//   bit=1 表示该配置来自 A35(SHM 有效)，bit=0 表示使用板级默认配置。
+//   QGC 据此显示 M33 当前用的是「默认配置」还是「A35 加载配置」。
+#define AFC7_CFGSRC_MOTOR  0x01U   /* bit0: 电机混控 */
+#define AFC7_CFGSRC_RC     0x02U   /* bit1: RC 协议/标校 */
+#define AFC7_CFGSRC_ROT    0x04U   /* bit2: 板→体旋转 */
+#define AFC7_CFGSRC_ALL    (AFC7_CFGSRC_MOTOR | AFC7_CFGSRC_RC | AFC7_CFGSRC_ROT)
 
 typedef struct __attribute__((packed)) {
     uint32_t  isM33Ready;
@@ -174,7 +183,8 @@ typedef struct __attribute__((packed)) {
     uint64_t  u64NavTimestampUs;   // 融合状态时标 (单调微秒)
     uint32_t  u32NavValidFlags;    // 分级有效标志 (bit0=att bit1=yaw bit2=alt bit3=xy_vel bit4=xy_pos)
     uint16_t  u16MotorCalibMask;   // 电调/舵机标校掩码：bit i=1 已标校(或固定类型无需标校)；0=未标校用默认值（QGC 据此提醒）
-    uint8_t   u8Reserved[2];       // 补齐到 88B (8 字节对齐)
+    uint8_t   u8ConfigSource;      // 配置来源位图 AFC7_CFGSRC_*（默认 vs A35）
+    uint8_t   u8FlyMode;           // M33 仲裁后的当前飞行模式 EAfc7FlyMode（上行 QGC 回显，替换原 u8Reserved 占位）
 } TM33StatusStru;               // 48 → 88B
 
 // 4. 传感器数据结构体
@@ -350,8 +360,9 @@ typedef enum {
     AFC7_FLYMODE_POS_HOLD  = 3U,   // 定点/航点悬停：+ 水平位置/速度环（需 GPS/光流）
     AFC7_FLYMODE_OFFBOARD  = 4U,   // 全自主：A35 位置/速度/航向前馈
     AFC7_FLYMODE_RTL       = 5U,   // 返航/降落
-    AFC7_FLYMODE_TAKEOFF   = 6U,   // 起飞（CH7 SB 中位）
-    AFC7_FLYMODE_GROUND    = 7U,   // 地面怠速（CH7 SB 上位）
+    AFC7_FLYMODE_TAKEOFF   = 6U,   // 起飞（CH7 SB 中位，自动爬升至起飞高度）
+    AFC7_FLYMODE_HOLD      = 7U,   // 待命/悬停（CH7 SB 低位，可遥控手动飞行/悬停待命，=PX4 Hold）
+    AFC7_FLYMODE_FOLLOW    = 8U,   // 跟随/跟踪（PX4 Follow Me，预留，首飞不实现）
     AFC7_FLYMODE_COUNT
 } EAfc7FlyMode;
 
@@ -367,7 +378,7 @@ typedef enum {
 #define AFC7_RC_CH_YAW         3U   // CH4 方向 Rudder (yaw)
 #define AFC7_RC_CH_MOTOR_SAFE  4U   // CH5 SG 电机安控开关（低端=电调断电）
 #define AFC7_RC_CH_FLYMODE_SE  5U   // CH6 SE 飞行模式开关（低=自稳/中=定高/高=航点，PX4 主模式三档）
-#define AFC7_RC_CH_MISSION_SB  6U   // CH7 SB 任务阶段开关（低=地面/中=起飞/高=航点，航点模式细分）
+#define AFC7_RC_CH_MISSION_SB  6U   // CH7 SB 任务阶段开关（低=待命/中=起飞/高=航点，航点模式细分）
 #define AFC7_RC_CH_RTL_SC      7U   // CH8 SC 返航开关（高=返航/降落，最高优先覆盖）
 
 // RC 杆量基准/满量程 (us)

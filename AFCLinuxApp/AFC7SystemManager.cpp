@@ -667,6 +667,13 @@ bool AFC7SystemManager::Init() {
             OnArmDisarm(res, ad);
         });
 
+    // 订阅 QGC 飞行模式切换 (DO_SET_MODE)：QGC 主界面模式下拉框 / Setup→Flight Modes
+    // 页面 RC 开关→模式映射，均经 DO_SET_MODE 下发，映射为 u8FlyCtrlMode 写分区5。
+    m_flightModeHandle = m_action->subscribe_flight_mode_change(
+        [this](mavsdk::ActionServer::Result res, mavsdk::ActionServer::FlightMode fm) {
+            OnFlightModeChange(res, fm);
+        });
+
     // 5.5 绑定 UDP 14550 监听 (QGC 默认接入端口)。
     //     【时序修复】延后到全部参数注入与插件初始化完成之后，确保 QGC 首次
     //     PARAM_REQUEST_LIST 时所有参数 (含自定义 SENS_BOARD_ROT) 均已注册。
@@ -681,6 +688,9 @@ bool AFC7SystemManager::Init() {
     // 6. 启动后台遥测线程
     m_running = true;
     m_telemetryThread = std::thread(&AFC7SystemManager::TelemetryLoop, this);
+
+    // 6.5 启动时发一次 Bridge Ready 状态文本（仅一次，勿放遥测循环里每秒刷屏 QGC）
+    m_telemetry->publish_status_text(m_readyStatusText);
 
     // 7. 启动测试态 M33 心跳模拟注入线程 (方案 B: 独立 50Hz 周期写端)
 #ifdef AFC7_LINUX_APP_FUN_TEST
@@ -775,7 +785,8 @@ void AFC7SystemManager::InitVirtualParams() {
             m_paramServer->provide_param_int(nm, static_cast<int32_t>(m_motorCfg.motor[i].u16FreqHz));
         }
     }
-    // RC 通道校准参数（QGC 遥控器校准页 RC1~RC8 MIN/TRIM/MAX/DZ/REVERSED，缺省恒等）
+    // RC 通道校准参数（QGC 遥控器校准页 RC1~RC8 MIN/TRIM/MAX/DZ/REV，缺省恒等；
+    // REV 为 QGC 校准拨杆自动检测的反向标志，-1=反向/1=正向，非手动配置项）
     {
         char nm[24];
         for (uint8_t ch = 1; ch <= 8; ++ch) {
@@ -791,7 +802,6 @@ void AFC7SystemManager::InitVirtualParams() {
             provide("MAX", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16MaxUs));
             provide("DZ", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u16DzUs));
             provide("REV", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed ? -1 : 1));
-            provide("REVERSED", static_cast<int32_t>(m_rcCalib.ch[ch - 1].u8Reversed));
         }
     }
 
@@ -965,8 +975,8 @@ static bool ParseMotorChParamName(const std::string& name, int& chIdx, int& fiel
     return true;
 }
 
-// 解析 "RC{ch}_{MIN|TRIM|MAX|DZ|REVERSED}" → 通道索引(0-based, CH1~CH8) + 字段类型；非法返回 false
-// field: 0=MIN 1=TRIM 2=MAX 3=DZ 4=REVERSED（QGC 遥控器校准页标准命名）
+// 解析 "RC{ch}_{MIN|TRIM|MAX|DZ|REV}" → 通道索引(0-based, CH1~CH8) + 字段类型；非法返回 false
+// field: 0=MIN 1=TRIM 2=MAX 3=DZ 4=REV（QGC 遥控器校准页标准命名，拨杆自动检测反向）
 static bool ParseRcCalibParamName(const std::string& name, int& chIdx, int& field) {
     if (name.size() < 4 || name[0] != 'R' || name[1] != 'C') return false;
     const char* p = name.c_str() + 2;
@@ -980,7 +990,6 @@ static bool ParseRcCalibParamName(const std::string& name, int& chIdx, int& fiel
     else if (strcmp(p, "MAX")      == 0) field = 2;
     else if (strcmp(p, "DZ")       == 0) field = 3;
     else if (strcmp(p, "REV")      == 0) field = 4;   /* PX4: -1=反向 0=自动 1=正常 */
-    else if (strcmp(p, "REVERSED") == 0) field = 5;   /* ArduPilot: 0=正常 1=反向 */
     else return false;
     chIdx = ch - 1;
     return true;
@@ -1086,7 +1095,7 @@ bool AFC7SystemManager::OnUavConfigParamChanged(const mavsdk::ParamServer::IntPa
         fprintf(stderr, "[CFG] PARAM_SET AFC_RC_TEST_CH=%d\n", m_rcTestCh);
         return true;
     } else {
-        // RC 通道校准参数 RC{ch}_{MIN|TRIM|MAX|DZ|REVERSED}（QGC 遥控器校准页下发）
+        // RC 通道校准参数 RC{ch}_{MIN|TRIM|MAX|DZ|REV}（QGC 遥控器校准页下发）
         int rcChIdx = -1, rcField = -1;
         if (ParseRcCalibParamName(param.name, rcChIdx, rcField)) {
             switch (rcField) {
@@ -1095,7 +1104,6 @@ bool AFC7SystemManager::OnUavConfigParamChanged(const mavsdk::ParamServer::IntPa
                 case 2: m_rcCalib.ch[rcChIdx].u16MaxUs   = static_cast<uint16_t>(v < 0 ? 0 : v); break;
                 case 3: m_rcCalib.ch[rcChIdx].u16DzUs    = static_cast<uint16_t>(v < 0 ? 0 : v); break;
                 case 4: m_rcCalib.ch[rcChIdx].u8Reversed = (v < 0) ? 1U : 0U; break;   /* PX4 REV: -1=反向 */
-                case 5: m_rcCalib.ch[rcChIdx].u8Reversed = (v != 0) ? 1U : 0U; break;  /* ArduPilot REVERSED */
                 default: return false;
             }
             AFC7UpdateRcCalibToShm(&m_rcCalib);
@@ -2601,7 +2609,13 @@ void AFC7SystemManager::ServiceLevelCal() {
 
 void AFC7SystemManager::OnArmDisarm(mavsdk::ActionServer::Result result,
                                     mavsdk::ActionServer::ArmDisarm armDisarm) {
+    fprintf(stderr, "[ARM] OnArmDisarm result=%d arm=%d force=%d\n",
+            static_cast<int>(result),
+            static_cast<int>(armDisarm.arm),
+            static_cast<int>(armDisarm.force));
     if (result != mavsdk::ActionServer::Result::Success) {
+        fprintf(stderr, "[ARM] 丢弃：result=%d != Success（QGC ARM 被 ActionServer 拒绝）\n",
+                static_cast<int>(result));
         // [ERROR ANCHOR]: QGC Arm/Disarm 动作回调失败。断点观察：result != Success
         //   (mavsdk::ActionServer::Result)，本次动作被丢弃、不下发 SHM。
         return;
@@ -2633,6 +2647,80 @@ void AFC7SystemManager::OnArmDisarm(mavsdk::ActionServer::Result result,
 
     // [DEBUG ANCHOR]: ARM/DISARM 指令已经 SHMWriteData 写入分区5 (navCmdPart.navCmd)。
     //   断点观察：cmd.u8ArmCmd / cmd.u32CmdSeq (m_actionSeq 自增) / g_pShmBase->navCmdPart.header.FrameSeq。
+}
+
+// QGC 飞行模式 (ActionServer::FlightMode, 对齐 PX4 MAVLink 模式) → M33 u8FlyCtrlMode (EAfc7FlyMode)。
+//   未识别/不支持的模式返回 AFC7_FLYMODE_NONE（M33 见此值退回 RC 开关分派，安全默认自稳）。
+static uint8_t MapQgcFlightMode(mavsdk::ActionServer::FlightMode fm)
+{
+    switch (fm) {
+        case mavsdk::ActionServer::FlightMode::Acro:            return AFC7_FLYMODE_ACRO;
+        case mavsdk::ActionServer::FlightMode::Manual:          return AFC7_FLYMODE_STABILIZE;  /* 手动=姿态自稳安全默认 */
+        case mavsdk::ActionServer::FlightMode::Stabilized:      return AFC7_FLYMODE_STABILIZE;
+        case mavsdk::ActionServer::FlightMode::Altctl:          return AFC7_FLYMODE_ALT_HOLD;
+        case mavsdk::ActionServer::FlightMode::Posctl:          return AFC7_FLYMODE_POS_HOLD;
+        case mavsdk::ActionServer::FlightMode::Hold:            return AFC7_FLYMODE_HOLD;
+        case mavsdk::ActionServer::FlightMode::Ready:           return AFC7_FLYMODE_HOLD;       /* 已解锁待命=待命/悬停 */
+        case mavsdk::ActionServer::FlightMode::Takeoff:         return AFC7_FLYMODE_TAKEOFF;
+        case mavsdk::ActionServer::FlightMode::Mission:         return AFC7_FLYMODE_POS_HOLD;   /* 航点=定点/航点悬停 */
+        case mavsdk::ActionServer::FlightMode::ReturnToLaunch:  return AFC7_FLYMODE_RTL;
+        case mavsdk::ActionServer::FlightMode::Land:            return AFC7_FLYMODE_RTL;        /* 降落并入返航/降落 */
+        case mavsdk::ActionServer::FlightMode::Offboard:        return AFC7_FLYMODE_OFFBOARD;
+        case mavsdk::ActionServer::FlightMode::FollowMe:        return AFC7_FLYMODE_FOLLOW;     /* 预留：首飞不实现 */
+        default:                                                return AFC7_FLYMODE_NONE;       /* Unknown 等：不覆盖 */
+    }
+}
+
+// M33 仲裁后的当前飞行模式 (EAfc7FlyMode) → PX4 HEARTBEAT custom_mode（main_mode<<16 | sub_mode）。
+// QGC 据 custom_mode 显示当前模式名；此为「回显」方向（M33 → QGC），与 MapQgcFlightMode（QGC → M33）互补。
+static uint32_t MapFlyModeToPx4CustomMode(uint8_t flyMode)
+{
+    switch (flyMode) {
+        case AFC7_FLYMODE_ACRO:      return (5U << 16);              /* PX4 ACRO */
+        case AFC7_FLYMODE_STABILIZE: return (7U << 16);              /* PX4 STABILIZED */
+        case AFC7_FLYMODE_ALT_HOLD:  return (2U << 16);              /* PX4 ALTCTL */
+        case AFC7_FLYMODE_POS_HOLD:  return (3U << 16);              /* PX4 POSCTL */
+        case AFC7_FLYMODE_OFFBOARD:  return (6U << 16);              /* PX4 OFFBOARD */
+        case AFC7_FLYMODE_RTL:       return (4U << 16) | (5U << 24);         /* PX4 AUTO/RTL */
+        case AFC7_FLYMODE_TAKEOFF:   return (4U << 16) | (2U << 24);         /* PX4 AUTO/TAKEOFF */
+        case AFC7_FLYMODE_HOLD:      return (4U << 16) | (3U << 24);         /* PX4 AUTO/LOITER（待命/悬停） */
+        case AFC7_FLYMODE_FOLLOW:    return (4U << 16) | (8U << 24);         /* PX4 AUTO/FOLLOW_TARGET（预留） */
+        default:                     return (7U << 16);              /* 兜底 STABILIZED */
+    }
+}
+
+void AFC7SystemManager::OnFlightModeChange(mavsdk::ActionServer::Result result,
+                                           mavsdk::ActionServer::FlightMode flightMode) {
+    if (result != mavsdk::ActionServer::Result::Success) {
+        // [ERROR ANCHOR]: QGC 飞行模式切换回调失败。断点观察：result != Success，本次切换丢弃。
+        return;
+    }
+
+    const uint8_t mode = MapQgcFlightMode(flightMode);
+    if (mode == AFC7_FLYMODE_NONE) {
+        // [DEBUG ANCHOR]: 收到未识别/不支持的飞行模式，不覆盖 RC 开关（退回自稳）。断点观察 flightMode。
+        return;
+    }
+
+    if (!m_shmReady.load() || !g_pShmBase) {
+        // [ERROR ANCHOR]: SHM 不可用，飞行模式指令丢弃。断点观察：m_shmReady==false / g_pShmBase==nullptr。
+        return;
+    }
+
+    const uint64_t nowUs = GetMonotonicUs();
+
+    TNavControlCmdStru cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.u64TimeSampleUs = nowUs;                          // 广义时标
+    cmd.u8FlyCtrlMode   = mode;                           // 只切飞行模式（覆盖 RC 开关，权威态）
+    cmd.u8ArmCmd        = AFC7_ARMCMD_NONE;               // 不触发解锁/上锁（与 OnArmDisarm 互不干扰）
+    cmd.u32CmdSeq       = m_actionSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    volatile void* pPayload = (volatile void*)&g_pShmBase->navCmdPart.navCmd;
+    SHMWriteData(pPayload, &cmd, sizeof(cmd), nowUs);
+
+    // [DEBUG ANCHOR]: 飞行模式指令已经 SHMWriteData 写入分区5。断点观察：cmd.u8FlyCtrlMode (映射后
+    //   的 EAfc7FlyMode) / cmd.u32CmdSeq / g_pShmBase->navCmdPart.header.FrameSeq。
 }
 
 bool AFC7SystemManager::SendLedTest(bool enable) {
@@ -2833,6 +2921,59 @@ void AFC7SystemManager::PublishTelemetryOnce() {
     // =====================================================================
     hasValidM33 = FetchM33Status(&m33);
 
+    // 配置来源上报：M33 的 u8ConfigSource 变化时发一次 STATUSTEXT，QGC 显示「默认 vs A35」配置
+    if (hasValidM33) {
+        const uint8_t cfgSrc = m33.u8ConfigSource;
+        if (cfgSrc != m_m33ConfigSource.load(std::memory_order_relaxed)) {
+            m_m33ConfigSource.store(cfgSrc, std::memory_order_relaxed);
+            mavsdk::TelemetryServer::StatusText cfgText;
+            cfgText.type = mavsdk::TelemetryServer::StatusTextType::Info;
+            if (cfgSrc == AFC7_CFGSRC_ALL) {
+                cfgText.text = "M33 config: A35 (motor+RC+rot)";
+            } else if (cfgSrc == 0U) {
+                cfgText.text = "M33 config: board default";
+            } else {
+                std::string s = "M33 config: partial (A35:";
+                if (cfgSrc & AFC7_CFGSRC_MOTOR) s += " motor";
+                if (cfgSrc & AFC7_CFGSRC_RC)    s += " RC";
+                if (cfgSrc & AFC7_CFGSRC_ROT)   s += " rot";
+                s += ")";
+                cfgText.text = s;
+            }
+            m_telemetry->publish_status_text(cfgText);
+        }
+
+        /* 模式回显：M33 仲裁后的 u8FlyMode → PX4 custom_mode（替换启动时写死的 65536 MANUAL）。
+         * 这样 QGC 界面始终显示 M33 真实工作模式（RC 切换 / QGC 下发 / 失控自稳），而非 QGC 自以为是。 */
+        static uint32_t s_lastCustomMode = 0xFFFFFFFFU;   /* 上次上报的 custom_mode（首拍强制刷新） */
+        const uint32_t cm = MapFlyModeToPx4CustomMode(m33.u8FlyMode);
+        if (cm != s_lastCustomMode) {
+            s_lastCustomMode = cm;
+            m_serverComp->set_custom_mode(cm);
+        }
+
+        /* CH6 SE 开机未回低档告警（RC 已连但模式开关未初始化，M33 锁 STABILIZE 直到拨过低档一次） */
+        static bool s_lastRcSeNotInit = false;
+        const bool seNotInit = (m33.sysHealthStatus.bits.bRcSeNotInit != 0U);
+        if (seNotInit != s_lastRcSeNotInit) {
+            s_lastRcSeNotInit = seNotInit;
+            mavsdk::TelemetryServer::StatusText txt;
+            txt.type = mavsdk::TelemetryServer::StatusTextType::Warning;
+            txt.text = seNotInit ? "RC 模式开关(CH6 SE)开机未回低档，已锁自稳" : "RC 模式开关已就绪";
+            m_telemetry->publish_status_text(txt);
+        }
+
+        /* 武装状态回显：M33 的 bArmedEnable → ActionServer armed 状态。
+         * 修复「QGC 点 Arm 后 Hold-to-Confirm 又弹回 Arm」——A35 此前从不上报 armed，
+         * QGC 永远认为未武装。边沿触发，仅 armed 变化时调用（set_armed_state 为阻塞接口）。 */
+        static bool s_lastArmed = false;
+        const bool armed = (m33.sysHealthStatus.bits.bArmedEnable != 0U);
+        if (armed != s_lastArmed) {
+            s_lastArmed = armed;
+            m_action->set_armed_state(armed);
+        }
+    }
+
     hasValidGps = FetchGpsData(&gps);
     // GPS 数据新鲜(有帧输出，含 NO_FIX) vs 定位可用(≥2D)分离：前者上行 GPS_RAW_INT(卫星数/质量)，
     // 后者才发布 position/velocity/home（避免无定位时把 (0,0) 伪坐标当有效位置发上 QGC）。
@@ -3002,7 +3143,7 @@ void AFC7SystemManager::PublishTelemetryOnce() {
     if (hasValidGps)  m_telemetry->publish_raw_gps(rawGps, gpsInfo);
     PublishGpsStatus();   // 卫星星空图 GPS_STATUS(25)，仅地面测试使能时上行
     PublishOptFlow();     // 光流/测距 DISTANCE_SENSOR(132)+OPTICAL_FLOW_RAD(106)，仅使能时上行
-    m_telemetry->publish_status_text(m_readyStatusText);
+    // （Bridge Ready 状态文本已移到 Init() 末尾发一次，此处不再每秒重复发送）
 
     m_telemetry->publish_extended_sys_state(
         mavsdk::TelemetryServer::VtolState::Mc,          // 多旋翼

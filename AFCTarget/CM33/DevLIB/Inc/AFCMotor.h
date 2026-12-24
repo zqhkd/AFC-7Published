@@ -170,9 +170,8 @@ extern volatile bool g_bMotorFromShm;
  * 由 readMotorFromShm 按 SHM 配置计算，AFCTask 上报 QGC 用于提醒用户标校。 */
 extern volatile uint16_t g_u16MotorCalibMask;
 
-/* DShot 单次 DMA 已发帧计数（dshotStartDma 每次成功启动 +1）。
- * Live-Watch 观测：持续自增 = setMotorVal 在正常发帧；停住 = 链路断。 */
-extern volatile uint32_t g_dshotIrqCnt;
+/* 诊断观察变量声明已统一归集到 AFCTestCorrObs.h（AFC7_OBS_SCEN_MOTOR 门控）；
+ * 此处仅保留生产状态（DMA 通道占用掩码）。 */
 
 /* HPDMA1 ch8~15 占用掩码：bit i = ch(8+i) 被 DShot 占用。其它硬件用前查 motorDshotDmaIsFree。 */
 extern volatile uint32_t g_dshotDmaUsedMask;
@@ -189,9 +188,9 @@ bool motorDshotDmaIsFree(uint8_t idx);
 void readMotorFromShm(void);
 
 /**
- * @brief 按已缓存的 SHM 机架配置初始化全部输出通道。
- *        返回是否成功完成初始化：无 SHM 配置返回 false；有配置则逐通道初始化、任一通道失败即 false。
- *        仅做 SHM 配置初始化，不含任何测试桩兜底（测试/用户初始化由 InitializeModel 自行管理）。
+ * @brief 按已缓存的机架配置初始化全部输出通道（无 SHM 时用板级默认混控，见 AFC7BoardDefaults.h）。
+ *        返回是否全部通道初始化成功：任一通道失败即 false。
+ *        readMotorFromShm 已保证 s_motorCfg 恒有效（默认或 SHM），本函数不再因无 SHM 而跳过。
  *        由 InitializeModel 调用，替代历史单通道测试 init。
  */
 bool bInitMotorAllFromCfg(void);

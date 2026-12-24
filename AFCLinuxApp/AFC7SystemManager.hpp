@@ -214,6 +214,10 @@ private:
     void OnArmDisarm(mavsdk::ActionServer::Result result,
                      mavsdk::ActionServer::ArmDisarm armDisarm);
 
+    // ActionServer 动作回调 (QGC 飞行模式切换 DO_SET_MODE)
+    void OnFlightModeChange(mavsdk::ActionServer::Result result,
+                            mavsdk::ActionServer::FlightMode flightMode);
+
     // 阶段 1.5：消除 QGC 开机检查弹窗 (版本伪装 / 任务空列表 / 标定拦截)
     void InitMavlinkInterception();                 // 注册 COMMAND_LONG/COMMAND_INT 拦截
     void OnCommandLong(const mavsdk::MavlinkDirectServer::MavlinkMessage& msg);
@@ -250,6 +254,7 @@ private:
     std::unique_ptr<mavsdk::MavlinkDirectServer> m_mavlinkDirect;   // MAVLink 直通服务器 (自定义遥测上行)
     std::unique_ptr<mavsdk::MissionRawServer>    m_missionRaw;      // 任务服务器 (回空航线，消除任务传输超时)
     mavsdk::ActionServer::ArmDisarmHandle          m_armDisarmHandle;
+    mavsdk::ActionServer::FlightModeChangeHandle   m_flightModeHandle;
     mavsdk::ParamServer::ChangedParamIntHandle     m_changedParamIntHandle;
     mavsdk::ParamServer::ChangedParamFloatHandle   m_changedParamFloatHandle;
     mavsdk::MavlinkDirectServer::MessageHandle     m_cmdLongHandle;  // COMMAND_LONG 拦截句柄
@@ -285,6 +290,10 @@ private:
 
     // ---- 遥控标校归一化 MANUAL_CONTROL 上报使能 (afc7Config.json 载入；调试开/正式关，默认开) ----
     bool m_manualControlReport{true};
+
+    // ---- M33 配置来源位图 (AFC7_CFGSRC_*，随 m33Status 上行；用于 QGC 显示默认 vs A35 配置) ----
+    //   0xFF = 尚未读到有效 m33Status；读到后缓存，变化时发一次 STATUSTEXT。
+    std::atomic<uint8_t> m_m33ConfigSource{0xFF};
 
     // ---- 遥控接收 + 集群 ID RAM 主拷贝 (afc7Config.json 载入 → SHM 分区1 T_SHM_SysParams) ----
     //   串口反相不是用户配置项：由「协议电平极性 + 板级 AFC7_RCIN_HW_INVERTER」异或确定，不进 JSON/SHM。

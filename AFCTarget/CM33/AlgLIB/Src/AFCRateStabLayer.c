@@ -10,8 +10,8 @@
 #include "AFCControlConfig.h"
 #include "stm32mp2xx.h"
 #include <string.h>
-#include "AFCTestCorrectObs.h"      /* obs_corr 正确性观察值（仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效） */
-#include "AFCTestTimePerformance.h" /* perf_stats / PerfRecordCycles（仅三组计时宏开启时生效） */
+#include "AFCTestCorrObs.h"      /* obs_corr 正确性观察值（仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效） */
+#include "AFCTestPerfObs.h" /* perf_stats / PerfRecordCycles（仅三组计时宏开启时生效） */
 
 /* Betaflight 官方标准缩放常数 (src/main/flight/pid.h) */
 #define BF_P_TERM_SCALE       0.032029f
@@ -38,9 +38,16 @@ static struct {
     float dtermLpfAlpha;
 } s_bfState;
 
-/* GDB 性能观测数组 (0:pidCycles 1:mixCycles 2:commitCycles 3:totalCycles
- *                    4:runCnt 5:arbResult 6:gatedCount) */
-volatile uint32_t s_rateCtrlObs[8] = { 0 };
+/* GDB 观测数组（速率层「原始」观测，仅 AFC7_DIAG_CORRECTNESS_OBS 开启时存在，关闭随整体零足迹移除；
+ * 不做子模块拆分——RateCtrlObsRecord 会读它，拆开会造成子开关互相耦合）：
+ *   0:pidCycles  1:mixCycles  2:commitCycles  3:totalCycles
+ *   4:runCnt     5:arbResult  6:gatedCount
+ *   7:thrustSpNorm 位模式
+ *   8~11:motorOutNorm[0..3] 位模式（IEEE-754，0x3F800000=1.0 满油门，
+ *        无电机调试时直读混控结果，判混控/稳定方向） */
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+volatile uint32_t s_rateCtrlObs[12] = { 0 };
+#endif
 
 /* ============================ 插槽实现 1：Betaflight 速率 PID ============================ */
 static void BfRatePid_Reset(void)
@@ -61,9 +68,14 @@ static void BfRatePid_Step(const float rateSpDegS[3], const float gyroMeasDegS[3
         float pTerm = param->kp[axis] * BF_P_TERM_SCALE * errorRate;
 
         /* 2. I 项：自身硬限幅抗饱和（itermLimit = itermWindup% × pidSumLimit，BF 语义，无跨环 Limit 标志耦合） */
+#ifdef AFC7_FLYALG_DIRECTION_TEST
+        /* 静态台架方向测试：ki 置 0，I 项恒 0，纯 P/D 判方向（测完删除本段及 AFCTestCorrObs.h 的宏） */
+        s_bfState.integrator[axis] = 0.0f;
+#else
         float itermLimit = 0.01f * param->itermWindup * param->pidSumLimit[axis];
         s_bfState.integrator[axis] += param->ki[axis] * BF_I_TERM_SCALE * errorRate * dt;
         s_bfState.integrator[axis] = ClampFloat(s_bfState.integrator[axis], -itermLimit, itermLimit);
+#endif
         float iTerm = s_bfState.integrator[axis];
 
         /* 3. D 项：基于陀螺测量值微分（无设定值阶跃冲击）+ PT1 一阶低通滤波 */
@@ -204,29 +216,89 @@ static inline void CommitMotorOutputs(const float motorOutNorm[AFC_MAX_MOTORS])
     }
 }
 
+/* 把 4 路电机输出指令(motorOutNorm)的 IEEE-754 位模式写入 s_rateCtrlObs[8..11]，
+ * 供 GDB 无电机调试时直读混控结果（0x3F800000=1.0 满油门，0x3D23D70A≈0.04 怠速）。
+ * 仅在 s_logSnap.motorOutNorm 填充完成后调用。仅 AFC7_DIAG_CORRECTNESS_OBS 开启时编译。 */
 #ifdef AFC7_DIAG_CORRECTNESS_OBS
+static void RateCtrlObsRecordMotorOut(void)
+{
+    uint32_t u;
+    for (uint32_t m = 0U; m < 4U; ++m) {
+        memcpy(&u, &s_logSnap.motorOutNorm[m], sizeof(u));
+        s_rateCtrlObs[8U + m] = u;
+    }
+}
+
 /* ============================ 正确性观察落盘 ============================
  * 把 s_logSnap 的 float 字段按 IEEE-754 位模式转存到 obs_corr（uint32），
  * 并把运行/门控计数一并落盘。调用前提：s_logSnap 已完全填充、s_rateCtrlObs[4]/[6]
- * 已更新（即本函数须置于 s_rateCtrlObs 写完之后）。仅 AFC7_DIAG_CORRECTNESS_OBS 开启时编译。 */
+ * 已更新（即本函数须置于 s_rateCtrlObs 写完之后）。
+ * 按子模块拆分：AFC7_OBS_RATE_LOOP（PID/指令/反馈/axisOutNorm/计数）、
+ * AFC7_OBS_MIXER（motorOutNorm[0..11]）。仅 AFC7_DIAG_CORRECTNESS_OBS 开启时编译。 */
 static void RateCtrlObsRecord(void)
 {
-    uint32_t u;
-    obs_corr[OBS_IDX_RATE_RUN_CNT]   = s_rateCtrlObs[4];
-    obs_corr[OBS_IDX_RATE_GATED_CNT] = s_rateCtrlObs[6];
+#ifdef AFC7_OBS_RATE_LOOP
+    {
+        uint32_t u;
+        obs_corr[OBS_IDX_RATE_RUN_CNT]   = s_rateCtrlObs[4];
+        obs_corr[OBS_IDX_RATE_GATED_CNT] = s_rateCtrlObs[6];
 
-    for (int i = 0; i < 3; ++i) {
-        memcpy(&u, &s_logSnap.pTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_PTERM_R + i] = u;
-        memcpy(&u, &s_logSnap.iTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_ITERM_R + i] = u;
-        memcpy(&u, &s_logSnap.dTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_DTERM_R + i] = u;
-        memcpy(&u, &s_logSnap.axisOutNorm[i],  sizeof(u)); obs_corr[OBS_IDX_RATE_AXIS_R   + i] = u;
-        memcpy(&u, &s_logSnap.rateSpDegS[i],   sizeof(u)); obs_corr[OBS_IDX_RATE_CMD_R    + i] = u;
-        memcpy(&u, &s_logSnap.gyroMeasDegS[i], sizeof(u)); obs_corr[OBS_IDX_RATE_GYRO_R   + i] = u;
+        for (int i = 0; i < 3; ++i) {
+            memcpy(&u, &s_logSnap.pTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_PTERM_R + i] = u;
+            memcpy(&u, &s_logSnap.iTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_ITERM_R + i] = u;
+            memcpy(&u, &s_logSnap.dTerm[i],        sizeof(u)); obs_corr[OBS_IDX_RATE_DTERM_R + i] = u;
+            memcpy(&u, &s_logSnap.axisOutNorm[i],  sizeof(u)); obs_corr[OBS_IDX_RATE_AXIS_R   + i] = u;
+            memcpy(&u, &s_logSnap.rateSpDegS[i],   sizeof(u)); obs_corr[OBS_IDX_RATE_CMD_R    + i] = u;
+            memcpy(&u, &s_logSnap.gyroMeasDegS[i], sizeof(u)); obs_corr[OBS_IDX_RATE_GYRO_R   + i] = u;
+        }
     }
-    for (uint32_t m = 0; m < AFC_MAX_MOTORS; ++m) {
-        memcpy(&u, &s_logSnap.motorOutNorm[m], sizeof(u)); obs_corr[OBS_IDX_RATE_MOTOR0 + m] = u;
+#endif
+
+#ifdef AFC7_OBS_MIXER
+    {
+        uint32_t u;
+        for (uint32_t m = 0; m < AFC_MAX_MOTORS; ++m) {
+            memcpy(&u, &s_logSnap.motorOutNorm[m], sizeof(u)); obs_corr[OBS_IDX_RATE_MOTOR0 + m] = u;
+        }
     }
+#endif
 }
+
+/* ===================== 飞行算法全链路时间历程缓冲实例 + 落盘 ===================== */
+#ifdef AFC7_OBS_FLY_TRACE
+volatile TFlyTraceSample s_flyTrace[AFC7_FLY_TRACE_LEN] = { 0 };
+volatile uint32_t        s_flyTraceW = 0;
+
+/* 2kHz 内环每 AFC7_FLY_TRACE_DIV 拍降采样写一拍（名义 50Hz）；解锁上升沿清零窗口；
+ * 满 AFC7_FLY_TRACE_LEN 后停止（线性缓冲，不覆盖），一次解锁=一个测试窗口。 */
+static void FlyTraceRecord(float thrustSpNorm, bool bArmedEnable)
+{
+    static uint32_t divCnt    = 0;
+    static bool     prevArmed = false;
+
+    if (bArmedEnable && !prevArmed) {   /* 解锁上升沿：清空，重新记录本次解锁后的机动 */
+        s_flyTraceW = 0U;
+        divCnt      = 0U;
+    }
+    prevArmed = bArmedEnable;
+
+    if (++divCnt < AFC7_FLY_TRACE_DIV) return;
+    divCnt = 0U;
+
+    if (s_flyTraceW >= AFC7_FLY_TRACE_LEN) return;   /* 满则停 */
+    volatile TFlyTraceSample *s = &s_flyTrace[s_flyTraceW++];
+    for (int i = 0; i < 3; ++i) {
+        s->rateSpDegS[i]   = s_logSnap.rateSpDegS[i];
+        s->gyroMeasDegS[i] = s_logSnap.gyroMeasDegS[i];
+        s->axisOutNorm[i]  = s_logSnap.axisOutNorm[i];
+    }
+    for (int m = 0; m < 4; ++m) {
+        s->motorOutNorm[m] = s_logSnap.motorOutNorm[m];
+    }
+    s->thrustSpNorm = thrustSpNorm;
+}
+#endif /* AFC7_OBS_FLY_TRACE */
+
 #endif /* AFC7_DIAG_CORRECTNESS_OBS */
 
 void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbImu,
@@ -234,7 +306,9 @@ void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbIm
 {
     if (!s_initialized || cmd == NULL) return;
 
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) || defined(ARBITRATE_ETC_TEST_TIME_STUB)
     uint32_t t0 = DWT->CYCCNT;
+#endif
     float gyroMeasDegS[3];
     for (int i = 0; i < 3; ++i) {
         gyroMeasDegS[i] = (arbResult != MEMS_ARB_HOLD && arbImu != NULL) ?
@@ -264,14 +338,20 @@ void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbIm
         }
         CommitMotorOutputs(s_logSnap.motorOutNorm);
 
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+        RateCtrlObsRecordMotorOut();
         s_rateCtrlObs[3] = DWT->CYCCNT - t0;
         s_rateCtrlObs[5] = (uint32_t)arbResult;
         s_rateCtrlObs[6]++;
+#endif
 #ifdef ARBITRATE_ETC_TEST_TIME_STUB
-        PerfRecordCycles(PERF_IDX_RATE_STAB_TOTAL, s_rateCtrlObs[3]);
+        PerfRecordCycles(PERF_IDX_RATE_STAB_TOTAL, DWT->CYCCNT - t0);
 #endif
 #ifdef AFC7_DIAG_CORRECTNESS_OBS
         RateCtrlObsRecord();
+#ifdef AFC7_OBS_FLY_TRACE
+        FlyTraceRecord(cmd->thrustSpNorm, cmd->bArmedEnable);
+#endif
 #endif
         return;
     }
@@ -279,21 +359,41 @@ void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbIm
     /* 空中闭环态：调用插槽 3（速率控制律）与插槽 4（混控器） */
     float axisOutNorm[3] = { 0.0f, 0.0f, 0.0f };
     s_pfnRateStep(cmd->rateSpDegS, gyroMeasDegS, INNER_LOOP_DT_SEC, &s_param, axisOutNorm, &s_logSnap);
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) || defined(ARBITRATE_ETC_TEST_TIME_STUB)
     uint32_t t1 = DWT->CYCCNT;
+#endif
+
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+    /* GDB 观测：混控器收到的 thrustSpNorm 位模式（0x3F71C71C≈0.944 正常，0x00000000=传递丢失） */
+    {
+        uint32_t u;
+        memcpy(&u, &cmd->thrustSpNorm, sizeof(u));
+        s_rateCtrlObs[7] = u;
+    }
+#endif
 
     s_pfnMixerStep(cmd->thrustSpNorm, axisOutNorm, &s_param, s_logSnap.motorOutNorm);
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) || defined(ARBITRATE_ETC_TEST_TIME_STUB)
     uint32_t t2 = DWT->CYCCNT;
+#endif
 
     CommitMotorOutputs(s_logSnap.motorOutNorm);
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+    RateCtrlObsRecordMotorOut();
+#endif
 
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) || defined(ARBITRATE_ETC_TEST_TIME_STUB)
     uint32_t t3 = DWT->CYCCNT;
+#endif
 
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
     s_rateCtrlObs[0] = t1 - t0;
     s_rateCtrlObs[1] = t2 - t1;
     s_rateCtrlObs[2] = t3 - t2;
     s_rateCtrlObs[3] = t3 - t0;
     s_rateCtrlObs[4]++;
     s_rateCtrlObs[5] = (uint32_t)arbResult;
+#endif
 #ifdef ARBITRATE_ETC_TEST_TIME_STUB
     PerfRecordCycles(PERF_IDX_RATE_STAB_PID,   t1 - t0);
     PerfRecordCycles(PERF_IDX_RATE_STAB_MIXER, t2 - t1);
@@ -301,6 +401,9 @@ void AfcRateStabLayerRun(EMemsArbitrationResult arbResult, const TImuData *arbIm
 #endif
 #ifdef AFC7_DIAG_CORRECTNESS_OBS
     RateCtrlObsRecord();
+#ifdef AFC7_OBS_FLY_TRACE
+    FlyTraceRecord(cmd->thrustSpNorm, cmd->bArmedEnable);
+#endif
 #endif
 }
 

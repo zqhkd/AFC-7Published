@@ -1,6 +1,6 @@
 /******************** (C) COPYRIGHT 2026 ACG Tech Co. *************************
  * 作    者 ： 曾庆华
- * 文 件 名 ： AFCTestTimePerformance.h
+ * 文 件 名 ： AFCTestPerfObs.h
  * 描    述 ： AFC-7 M33 速率稳定层函数 DWT CYCCNT 周期埋点性能测试基础设施
  *           —— 仅增加测量逻辑，不修改任何业务数据流。
  * 版    本 ： V1.00.261016
@@ -18,8 +18,8 @@
  * 【注意】PERF_START/PERF_END 展开后直接引用 DWT->CYCCNT，调用文件须已包含
  *        stm32mp2xx.h（CMSIS core）使 DWT 宏可见；否则在对应 #ifdef 块内自行补 include。
  *****************************************************************************/
-#ifndef __AFC_TEST_TIME_PERFORMANCE_H__
-#define __AFC_TEST_TIME_PERFORMANCE_H__
+#ifndef __AFC_TEST_PERF_OBS_H__
+#define __AFC_TEST_PERF_OBS_H__
 
 #include <stdint.h>
 
@@ -121,4 +121,4 @@ static inline void PerfRecordCycles(uint32_t idx, uint32_t cycles)
 
 #endif /* any TEST_TIME_STUB */
 
-#endif /* __AFC_TEST_TIME_PERFORMANCE_H__ */
+#endif /* __AFC_TEST_PERF_OBS_H__ */

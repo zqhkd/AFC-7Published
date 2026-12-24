@@ -256,12 +256,8 @@ bool initDPS310(void)
     DPS310_CS(false);
     HAL_Delay(2U);
 
-    volatile uint32_t obs_dps[1];
-
     /* 2. 上电自检：PID == 0x10 */
     if (!DPS310_ReadReg(DPS310_REG_PID, &pid) || pid != DPS310_WHOAMI_VALUE) {
-        obs_dps[0] = (uint32_t)pid;
-        (void)obs_dps;
         return false;
     }
 

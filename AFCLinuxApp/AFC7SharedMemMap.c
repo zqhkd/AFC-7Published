@@ -21,6 +21,7 @@
 
 #include "AFC7SharedMemMap.h"
 #include "../Common/AFCSHMTransfer.h"  // SHMReadData()/SHMWriteData() 无锁传输 (static inline)
+#include "../Common/AFC7BoardDefaults.h"  // Afc7MotorCfgBoardDefaults/Afc7RcCalibBoardDefaults（A35/M33 共用板级默认）
 #include "AFC7InitA35Para.h"  // 引入测试宏
 
 // 共享内存设备节点
@@ -149,17 +150,8 @@ bool AFC7UpdateMotorCfgToShm(const TSHMMotorCfg* pCfg)
 // =========================================================================
 void AFC7InitRcCalibDefaults(TRcCalib* pCalib)
 {
-    if (pCalib == NULL) {
-        return;
-    }
-    memset(pCalib, 0, sizeof(*pCalib));
-    for (uint8_t i = 0; i < 8U; i++) {
-        pCalib->ch[i].u16MinUs   = 1000U;
-        pCalib->ch[i].u16TrimUs  = 1500U;
-        pCalib->ch[i].u16MaxUs   = 2000U;
-        pCalib->ch[i].u16DzUs    = 0U;
-        pCalib->ch[i].u8Reversed = 0U;
-    }
+    /* 与 M33 共用板级默认（Common/AFC7BoardDefaults.h），保证 A35/M33 缺省一致 */
+    Afc7RcCalibBoardDefaults(pCalib);
 }
 
 bool AFC7UpdateRcCalibToShm(const TRcCalib* pCalib)
@@ -197,34 +189,8 @@ bool AFC7UpdateRcCalibToShm(const TRcCalib* pCalib)
 // =========================================================================
 void AFC7InitMotorCfgDefaults(TSHMMotorCfg* pCfg)
 {
-    if (pCfg == NULL) {
-        return;
-    }
-    memset(pCfg, 0, sizeof(*pCfg));
-    pCfg->u32Version   = 1U;
-    pCfg->u8MotorCount = AFC7_MOTOR_NUM_MAX;   /* 板级固定 12 路 PWM，恒为 12 */
-
-    /* 主电机1-4(物理通道0~3) → DShot300，缺省 QuadX 电机 M1~M4 */
-    for (uint8_t i = 0; i < 4U; i++) {
-        pCfg->motor[i].u8PhysCh = i;
-        pCfg->motor[i].u8Proto  = AFC_MOTOR_DSHOT300;
-        pCfg->motor[i].u8Motor  = (uint8_t)(i + 1U);   /* M1~M4 */
-    }
-    /* 辅电机5-8(物理通道4~7) → DShot300，缺省未使用（六/八旋翼扩展时经 QGC 改 M5~M8） */
-    for (uint8_t i = 4U; i < 8U; i++) {
-        pCfg->motor[i].u8PhysCh = i;
-        pCfg->motor[i].u8Proto  = AFC_MOTOR_DSHOT300;
-        pCfg->motor[i].u8Motor  = AFC7_CH_UNUSED;
-    }
-    /* PWM9-12(物理通道8~11) → 自定义 PWM 舵机 50Hz 1000~2000us，缺省 S1~S4 */
-    for (uint8_t i = 8U; i < 12U; i++) {
-        pCfg->motor[i].u8PhysCh  = i;
-        pCfg->motor[i].u8Proto   = AFC_SERVO_PWM_CUSTOM;   /* 舵机型（bIsServo=true，量纲[-1,+1]） */
-        pCfg->motor[i].u16MinUs  = 1000U;
-        pCfg->motor[i].u16MaxUs  = 2000U;
-        pCfg->motor[i].u16FreqHz = 50U;   /* 50Hz 刷新 */
-        pCfg->motor[i].u8Motor   = (uint8_t)(AFC7_CH_SERVO_MIN + (i - 8U));   /* S1~S4 = 9~12 */
-    }
+    /* 与 M33 共用板级默认（Common/AFC7BoardDefaults.h），保证 A35/M33 缺省一致 */
+    Afc7MotorCfgBoardDefaults(pCfg);
 }
 
 bool AFC7InitMotorCfgToShm(void)
@@ -235,6 +201,28 @@ bool AFC7InitMotorCfgToShm(void)
     TSHMMotorCfg cfg;
     AFC7InitMotorCfgDefaults(&cfg);
     return AFC7UpdateMotorCfgToShm(&cfg);
+}
+
+// =========================================================================
+// 分区5 导航控制指令清零 (A35 → M33)
+//   用途：A35 启动/重启时把 navCmd 清零（u32CmdSeq=0），使 M33 复位后不会读到
+//   上个会话残留的 QGC 模式指令。SHM 落在 DDR，M33 复位不清 DDR，navCmd 残留会
+//   经 seqlock 被 M33 当有效指令重读；须显式清零。
+//   经 SHMWriteData 落盘（LatchFlag=LOCKED + FrameSeq 偶数），M33 读到 u32CmdSeq=0
+//   → 判「无有效 QGC 指令」，s_qgcFlyMode 复位 NONE。
+// =========================================================================
+bool AFC7ClearNavCmdToShm(void)
+{
+    if (!g_pShmBase) {
+        return false;
+    }
+
+    TNavControlCmdStru cmd;
+    memset(&cmd, 0, sizeof(cmd));   // u32CmdSeq=0、u8FlyCtrlMode=0、u8ArmCmd=0
+
+    volatile void* pPayload = (volatile void*)&g_pShmBase->navCmdPart.navCmd;
+    SHMWriteData(pPayload, &cmd, sizeof(cmd), ShmMonotonicUs());
+    return true;
 }
 
 // =========================================================================
@@ -268,6 +256,8 @@ bool AFC7SharedMemMap_Init(void)
     AFC7InitSysParamsToShm();
     // 分区1 机架电机配置默认填充：缺省 QuadX（QGC 机架参数后续覆盖）
     AFC7InitMotorCfgToShm();
+    // 分区5 导航控制指令清零：M33 复位后不读到上个会话残留的 QGC 模式指令
+    AFC7ClearNavCmdToShm();
 
     printf("[AFC7-SHM] 共享内存映射成功: virt=%p, phys=0x%08X\n", p, SHM_BASE_ADDR);
     return true;

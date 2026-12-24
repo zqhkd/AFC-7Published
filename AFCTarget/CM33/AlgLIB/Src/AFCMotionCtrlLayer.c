@@ -21,6 +21,7 @@
 #include "AFCArming.h"         /* 解锁/上锁仲裁（唯一解锁状态真源） */
 #include "MemsImuCalib.h"      /* MemsImuCalibGetPhase —— 解锁门控：陀螺标校须 ARMING 收敛 */
 #include "AFCRcCom.h"          /* g_bUsedOfRc / g_bRcFailsafe —— RC 失控时模式分派回退安全默认 */
+#include "AFCTestCorrObs.h" /* obs_corr 正确性观察值（仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效） */
 #include <math.h>
 #include <string.h>
 
@@ -47,6 +48,27 @@ static TAfcMotionCtrlState s_state;
 static bool             s_initialized = false;
 static bool             s_rcArmPending = false;   /* RC 外八字解锁请求锁存（跨陀螺标校窗口保持） */
 
+/* 飞行模式控制权仲裁状态（50Hz 慢环更新，ResolveFlyMode 只读；观测也读）：
+ *   - RC 从未连接 → QGC u8FlyCtrlMode 全权（无遥控器全程自动化）；
+ *   - RC 在位有效 → RC 开关分派，QGC 模式请求被主动丢弃；
+ *   - RC 连接后失控/丢帧 → 强制 STABILIZE（安全红线）。 */
+static uint8_t  s_qgcFlyMode     = AFC7_FLYMODE_NONE;   /* QGC 下发的模式（仅 RC 从未连接时生效） */
+static uint16_t s_rcFrameCntPrev = 0;    /* 上一拍 RC 有效帧计数（帧新鲜度看门狗） */
+static uint16_t s_rcStaleSlowCnt = 0;    /* 连续无新帧的慢环拍数 */
+static bool     s_rcEverLinked   = false;/* 本 boot 是否曾收到过 RC 有效帧 */
+static bool     s_seSeenLow      = false;/* CH6 SE 开机 sanity：是否已见过低档 */
+
+/* RC 帧停滞判定拍数：50Hz 慢环 × 25 = 500ms 无新帧即判失控/丢失（SBUS ~100Hz，每 20ms 慢环窗口必来 ≥1 帧） */
+#define AFC7_RC_STALE_SLOW_CNT  25U
+
+/* RC 链路状态编码（0=从未连接 1=在位有效 2=失控 3=丢帧停滞），供观测与时间历程共用 */
+static uint8_t RcLinkStateCode(void)
+{
+    if (!s_rcEverLinked) return 0U;
+    if (g_bRcFailsafe)   return 2U;
+    return (s_rcStaleSlowCnt < AFC7_RC_STALE_SLOW_CNT) ? 1U : 3U;
+}
+
 /* 上电水平静置检查（对齐 AFC-6 level_space_check / System_Init_Status）：
  * 加计模长≈g（无振动/自由落体）+ 水平分量小（小倾角）+ 静止（|ω|<0.1rad/s），
  * 连续 AFC7_LEVEL_INIT_STEPS 拍判初始化完成，作为解锁门控条件之一。 */
@@ -54,8 +76,79 @@ static uint16_t s_levelReadyCount = 0;
 #define AFC7_LEVEL_INIT_STEPS  130U   /* 50Hz 下 130 拍 ≈ 2.6s（AFC-6 同款阈值） */
 #define AFC7_ARM_MAX_TILT_RAD  0.35f  /* 解锁初始倾角上限 ≈20° */
 
-/* GDB 观测数组 (0:runCnt 1:ground 2:armed 3:landComplete 4:navCmdSeq 5:armCmd 6:flyMode 7:rcArmPending) */
+/* GDB 观测数组 (0:runCnt 1:ground 2:armed 3:landComplete 4:navCmdSeq 5:armCmd 6:flyMode 7:rcArmPending)；
+ * 仅 AFC7_OBS_SCEN_MIDLOOP 开启时存在 */
+#ifdef AFC7_OBS_SCEN_MIDLOOP
 volatile uint32_t s_midLoopObs[8] = { 0 };
+#endif
+
+/* GDB 观测数组 2：解锁链路诊断（标校后四轴 + 手势 + 预检，volatile 直写不改业务流）
+ * 0:rcRollUs 1:rcPitchUs 2:rcThrUs 3:rcYawUs（标校后 canonical us，比对 1700/1200 阈值，原始值见 g_rcChUs）
+ * 4:armGesture（外八字四轴布尔） 5:armGestureTick（累计 ms，须达 AFC7_RC_ARM_HOLD_MS=400）
+ * 6:bSystemInit（上电水平静置） 7:bPreArmOk（预检整体放行）
+ * 8:thrustSpNorm 位模式（float 转 uint32，0x3F71C71C≈0.944 正常，0x00000000=门控未过）；
+ * 仅 AFC7_OBS_SCEN_ARM 开启时存在 */
+#ifdef AFC7_OBS_SCEN_ARM
+volatile uint32_t s_armDiagObs[9] = { 0 };
+#endif
+
+/* 联调仲裁时间历程缓冲：一次上电 = 一个窗口，10Hz 降采样记录仲裁状态演变（仿 s_flyTrace）。
+ * 仅 AFC7_OBS_MODE_TRACE 开启时存在 */
+#ifdef AFC7_OBS_MODE_TRACE
+volatile TModeTraceSample s_modeTrace[AFC7_MODE_TRACE_LEN] = {{0}};
+volatile uint32_t         s_modeTraceW = 0;
+static uint8_t            s_modeTraceDiv = 0;
+#endif
+
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+/* ============================ 飞行算法全链路观测落盘（50Hz） ============================
+ * 把运动控制层「已算出」的 RC 输入（标校后 us）/ 姿态反馈 / 目标姿态 / 基准推力 /
+ * 模式 / 解锁 / 电机安控 转存到 obs_corr（float 按 IEEE-754 位模式存 uint32）。
+ * 纯拷贝、不改业务流；速率层半链（三通道指令 rateSpDegS / PID / 混控 / 电机输出）由
+ * AfcRateStabLayer.c 的 RateCtrlObsRecord（2kHz ISR）更新。仅 AFC7_DIAG_CORRECTNESS_OBS
+ * 开启时编译，否则零足迹。 */
+static void MotionCtrlObsRecord(const uint16_t rcChUs[16], const TNavControlCmdStru *navCmd)
+{
+#ifdef AFC7_OBS_RC_PROC
+    obs_corr[OBS_IDX_RC_ROLL_US]     = rcChUs[AFC7_RC_CH_ROLL];
+    obs_corr[OBS_IDX_RC_PITCH_US]    = rcChUs[AFC7_RC_CH_PITCH];
+    obs_corr[OBS_IDX_RC_THROTTLE_US] = rcChUs[AFC7_RC_CH_THROTTLE];
+    obs_corr[OBS_IDX_RC_YAW_US]      = rcChUs[AFC7_RC_CH_YAW];
+    obs_corr[OBS_IDX_RC_SE_US]       = rcChUs[AFC7_RC_CH_FLYMODE_SE];
+    obs_corr[OBS_IDX_RC_SB_US]       = rcChUs[AFC7_RC_CH_MISSION_SB];
+    obs_corr[OBS_IDX_RC_SC_US]       = rcChUs[AFC7_RC_CH_RTL_SC];
+#endif
+
+#ifdef AFC7_OBS_ATT_LOOP
+    {
+        uint32_t u;
+        memcpy(&u, &s_state.rollDeg,         sizeof(u)); obs_corr[OBS_IDX_MC_ATT_ROLL]  = u;
+        memcpy(&u, &s_state.pitchDeg,        sizeof(u)); obs_corr[OBS_IDX_MC_ATT_PITCH] = u;
+        memcpy(&u, &s_state.yawDeg,          sizeof(u)); obs_corr[OBS_IDX_MC_ATT_YAW]   = u;
+        memcpy(&u, &s_state.targetAttDeg[0], sizeof(u)); obs_corr[OBS_IDX_MC_TGT_ROLL]  = u;
+        memcpy(&u, &s_state.targetAttDeg[1], sizeof(u)); obs_corr[OBS_IDX_MC_TGT_PITCH] = u;
+        memcpy(&u, &s_state.targetAttDeg[2], sizeof(u)); obs_corr[OBS_IDX_MC_TGT_YAW]   = u;
+    }
+#endif
+
+#ifdef AFC7_OBS_FLYMODE_ARM
+    {
+        uint32_t u;
+        memcpy(&u, &s_state.thrustSpNorm, sizeof(u)); obs_corr[OBS_IDX_MC_THRUST] = u;
+    }
+    obs_corr[OBS_IDX_MC_FLYMODE]    = s_state.u8FlyMode;
+    obs_corr[OBS_IDX_MC_ARMED]      = s_state.bArmed ? 1U : 0U;
+    obs_corr[OBS_IDX_MC_MOTOR_SAFE] = s_state.bMotorSafe ? 1U : 0U;
+
+    /* 联调仲裁观测：QGC 指令 + RC 链路状态 + CH6 SE 开机 sanity（50Hz 慢环快照） */
+    obs_corr[OBS_IDX_NAVCMD_FLYMODE] = (navCmd != NULL) ? navCmd->u8FlyCtrlMode : 0xFFU;
+    obs_corr[OBS_IDX_NAVCMD_ARMCMD]  = (navCmd != NULL) ? navCmd->u8ArmCmd : 0U;
+    obs_corr[OBS_IDX_NAVCMD_SEQ]     = (navCmd != NULL) ? navCmd->u32CmdSeq : 0U;
+    obs_corr[OBS_IDX_RC_LINK_STATE] = RcLinkStateCode();
+    obs_corr[OBS_IDX_RC_SE_NOTINIT] = (s_rcEverLinked && !s_seSeenLow) ? 1U : 0U;
+#endif
+}
+#endif /* AFC7_DIAG_CORRECTNESS_OBS */
 
 /* ============================ 姿态/高度估计已下沉至统一估计器 ============================
  * 原 AttitudeEstimate（陀螺+加计姿态 CF）与 AltitudeEstimate（气压+加计高度 CF）
@@ -158,6 +251,10 @@ void AfcMotionCtrlLayerInit(void)
     s_initialized = true;
 }
 
+/* 解锁后曾经离地标志：作为「着陆完成」判据的前提，防止解锁后地面怠速被误判为着陆完成
+ * （否则 bLandComplete 立即回 true → thrustSpNorm 被 !bLandComplete 门控恒 0 → 无法起飞）。 */
+static bool s_hasLeftGround = false;
+
 /* ============================ 解锁/上锁边沿副作用 ============================ */
 static void ProcessArmEvent(EAfcArmEvt evt)
 {
@@ -167,6 +264,7 @@ static void ProcessArmEvent(EAfcArmEvt evt)
         g_Afc6CfEstimator.reset();            /* 导航解算重置：航向/水平速度位置死算、CF 状态清零 */
         Afc6CfEstimatorSetFastGround(false);  /* 切正常模式：慢增益抗振动（对齐 dcm_fast_ground_gains=false） */
         s_state.bLandComplete = false;
+        s_hasLeftGround       = false;         /* 新一次解锁：尚未离地 */
         s_state.targetAltM    = s_state.altM;
         s_state.targetYawDeg  = s_state.yawDeg;
         s_state.velZInteg     = 0.0f;
@@ -174,6 +272,7 @@ static void ProcessArmEvent(EAfcArmEvt evt)
     } else if (evt == AFC_ARM_EVT_DISARMED) {
         Afc6CfEstimatorSetFastGround(true);   /* 回到地面快速收敛模式（对齐 dcm_fast_ground_gains=true） */
         s_state.bLandComplete = true;
+        s_hasLeftGround       = false;         /* 上锁复位：下次解锁重新判定离地 */
         s_state.velZInteg     = 0.0f;
         s_state.accZInteg     = 0.0f;
     }
@@ -186,9 +285,14 @@ static void GroundLandDetect(float accNorm)
     bool ground = (fabsf(accNorm - GRAVITY_MSS) < s_param.groundAccelTolMss);
     s_state.bGround = ground;
 
-    /* 着陆判断：已解锁、贴近地面、垂直速度小 → 判定着陆完成；再次离地则清除 */
+    /* 解锁后首次离地置位：作为「着陆完成」判据的前提，防止解锁后地面怠速被误判着陆完成 */
+    if (s_state.bArmed && !ground) {
+        s_hasLeftGround = true;
+    }
+
+    /* 着陆判断：只有「飞过又落地」才判着陆完成；再次离地则清除 */
     if (s_state.bArmed && !s_state.bLandComplete) {
-        if (ground && s_state.altM < s_param.landAltThreshM &&
+        if (s_hasLeftGround && ground && s_state.altM < s_param.landAltThreshM &&
             fabsf(s_state.velZMps) < s_param.landVelThreshMps) {
             s_state.bLandComplete = true;
         }
@@ -215,46 +319,69 @@ static inline float RcNorm(uint16_t us)
     return n;
 }
 
-/* QGC 下发的飞行模式覆盖（u8FlyCtrlMode），AFC7_FLYMODE_NONE=未下发，退回 RC 开关分派。
- * 由 50Hz 慢环从 navCmd 更新，250Hz 快环只读（模式为人手切换速率，50Hz 刷新足够）。 */
-static uint8_t s_qgcFlyMode = AFC7_FLYMODE_NONE;
+/* ============================ 飞行模式控制权仲裁 ============================
+ * 控制权来源二选一 + 安全兜底（RC 优先，QGC 仅「RC 从未连接」时全权）：
+ *   ① RC 从未连接（本 boot 未收到过任何有效帧）→ QGC u8FlyCtrlMode 全权（无遥控器全程自动化）；
+ *   ② RC 在位且有效（有新鲜帧 + 无失控）→ RC 开关分派（CH8 RTL / CH6 SE 三档 / CH7 SB 阶梯），
+ *      QGC 模式请求被主动丢弃；
+ *   ③ RC 曾连接后失控/丢帧（g_bRcFailsafe 或帧停滞超时）→ 强制 STABILIZE（安全红线，
+ *      既不归 RC 也不归 QGC，杜绝「手动飞着丢信号突然被 QGC 接管」）。
+ * 输入（QGC 模式 + RC 帧新鲜度 + SE 开机 sanity）由 50Hz 慢环刷新，250Hz 快环只读。
+ * 状态声明见文件头「本地参数与状态实例」区。 */
 
-/* 飞行模式分派（参考 PX4 主模式三档 + AFC-6 手动/定高/航点 + Betaflight 优先级）：
- *   1. QGC u8FlyCtrlMode 优先（非 NONE 且合法时直接采用）；
- *   2. RC 未就绪/失控 → 回退自稳 STABILIZE（手动，安全默认）；
- *   3. CH8(SC) 高 → 返航/降落 RTL（最高优先安全覆盖）；
- *   4. CH6(SE) 高=航点 → 依 CH7(SB) 任务阶段细分：低=地面 / 中=起飞 / 高=航点(POS_HOLD)；
- *   5. CH6(SE) 中=定高 ALT_HOLD；
- *   6. CH6(SE) 低=自稳 STABILIZE（手动，三开关初始低端即此档）。 */
+/* 50Hz 慢环每拍调用一次：刷新 RC 帧新鲜度看门狗（250Hz 快环不调用，避免 5 倍速率误计数）。 */
+static void UpdateRcLinkState(void)
+{
+    if (g_rcFrameCnt != s_rcFrameCntPrev) {
+        s_rcFrameCntPrev = g_rcFrameCnt;
+        s_rcStaleSlowCnt = 0;
+        s_rcEverLinked   = true;
+    } else if (s_rcStaleSlowCnt < AFC7_RC_STALE_SLOW_CNT) {
+        s_rcStaleSlowCnt++;
+    }
+}
+
 static uint8_t ResolveFlyMode(const uint16_t rcChUs[16])
 {
-    /* 1. QGC 优先 */
-    if (s_qgcFlyMode != AFC7_FLYMODE_NONE && s_qgcFlyMode < AFC7_FLYMODE_COUNT) {
-        return s_qgcFlyMode;
-    }
-    /* 2. RC 未就绪/失控：回退自稳（手动，安全默认），杜绝 RC 无信号时误判成危险模式 */
-    if (!g_bUsedOfRc || g_bRcFailsafe) {
+    /* ① RC 从未连接 → QGC 全权（无遥控器全程自动化） */
+    if (!s_rcEverLinked) {
+        if (s_qgcFlyMode != AFC7_FLYMODE_NONE && s_qgcFlyMode < AFC7_FLYMODE_COUNT) {
+            return s_qgcFlyMode;
+        }
         return AFC7_FLYMODE_STABILIZE;
     }
-    /* 3. CH8(SC) 高 = 返航（最高优先） */
+
+    /* ② RC 曾连接但已失控/丢帧 → 强制自稳（安全红线，QGC 也不接管） */
+    bool rcFresh = (s_rcStaleSlowCnt < AFC7_RC_STALE_SLOW_CNT);
+    if (g_bRcFailsafe || !rcFresh) {
+        return AFC7_FLYMODE_STABILIZE;
+    }
+
+    /* ③ RC 在位且有效 → RC 开关分派（QGC 模式请求被主动丢弃） */
+    /* 3a. 开机 SE 未回低档：锁 STABILIZE 直到拨过低档一次（防上电就进非手动模式） */
+    if (!s_seSeenLow) {
+        if (rcChUs[AFC7_RC_CH_FLYMODE_SE] <= AFC7_RC_MODE_LOW_US) {
+            s_seSeenLow = true;          /* 见过低档 → 放行正常分派 */
+        } else {
+            return AFC7_FLYMODE_STABILIZE;
+        }
+    }
+    /* 3b. CH8(SC) 高 = 返航（最高优先安全覆盖） */
     if (rcChUs[AFC7_RC_CH_RTL_SC] > AFC7_RC_MODE_HIGH_US) {
         return AFC7_FLYMODE_RTL;
     }
-    /* 4. CH6(SE) 主模式三档 */
+    /* 3c. CH6(SE) 主模式三档 */
     uint16_t se = rcChUs[AFC7_RC_CH_FLYMODE_SE];
     if (se > AFC7_RC_MODE_HIGH_US) {
-        /* 高=航点 → CH7(SB) 任务阶段细分：低=地面 / 中=起飞 / 高=航点 */
         uint16_t sb = rcChUs[AFC7_RC_CH_MISSION_SB];
-        if (sb < AFC7_RC_MODE_LOW_US)  return AFC7_FLYMODE_GROUND;   /* 低=地面 */
+        if (sb < AFC7_RC_MODE_LOW_US)  return AFC7_FLYMODE_HOLD;     /* 低=待命 */
         if (sb < AFC7_RC_MODE_HIGH_US) return AFC7_FLYMODE_TAKEOFF;  /* 中=起飞 */
         return AFC7_FLYMODE_POS_HOLD;                                /* 高=航点 */
     }
-    /* 5. 中=定高 */
     if (se > AFC7_RC_MODE_LOW_US) {
-        return AFC7_FLYMODE_ALT_HOLD;
+        return AFC7_FLYMODE_ALT_HOLD;   /* 中=定高 */
     }
-    /* 6. 低=自稳（手动，初始位置） */
-    return AFC7_FLYMODE_STABILIZE;
+    return AFC7_FLYMODE_STABILIZE;      /* 低=自稳 */
 }
 
 /* 外八字解锁手势持续检测（50Hz 慢环每拍累计时长，达到 AFC7_RC_ARM_HOLD_MS 才生效）。
@@ -268,7 +395,10 @@ static bool    s_armGestureHeldPrev = false;
 __attribute__((noinline))   /* -O2 下防止被内联进 StepSlow，保持独立符号供 GDB 断点 */
 static bool UpdateRcArmGesture(const uint16_t rcChUs[16], uint32_t dtMs)
 {
-    /* 外八字（双杆向下外八字）= roll 高位(>HIGH) + pitch/油门/方向 低位(<LOW) */
+    /* 外八字（双杆向下外八字）= roll 高位(>HIGH) + pitch/油门/方向 低位(<LOW)。
+     * 【标校方向铁律】此处永远用标校后 canonical us 的「标准方向」，通道物理反向一律由
+     *  RC 标校 REVERSED 字段处理，绝不在手势判定里硬编码符号——否则 M33 单步调试(恒等标校)
+     *  与接 A35(REVERSED 标校) 符号相反，极易踩坑。 */
     bool armGesture = (rcChUs[AFC7_RC_CH_ROLL]     > AFC7_RC_ARM_STICK_HIGH_US) &&
                       (rcChUs[AFC7_RC_CH_PITCH]    < AFC7_RC_ARM_STICK_LOW_US)  &&
                       (rcChUs[AFC7_RC_CH_THROTTLE] < AFC7_RC_ARM_STICK_LOW_US)  &&
@@ -278,15 +408,23 @@ static bool UpdateRcArmGesture(const uint16_t rcChUs[16], uint32_t dtMs)
     bool held = (s_armGestureTick >= AFC7_RC_ARM_HOLD_MS);
     bool edge = held && !s_armGestureHeldPrev;   /* 上升沿：仅在「未保持→保持」瞬间为 true */
     s_armGestureHeldPrev = held;
+
+#ifdef AFC7_OBS_SCEN_ARM
+    s_armDiagObs[4] = armGesture ? 1U : 0U;   /* GDB 观测：外八字四轴布尔 */
+    s_armDiagObs[5] = s_armGestureTick;       /* GDB 观测：手势累计 ms */
+#endif
     return edge;
 }
 
 /* AFC-6 Auto_Armed_Check 同源：自动上锁检测（50Hz 慢环，仅已解锁时生效）。
  *   ① 翻转/大倾角保护：|ax|>7 或 |ay|>7 或 az>0（FRD 系水平 az≈-g，>0 即倒扣）持续 N 拍；
- *   ② 油门低位关机：推力≈0 且 RC 油门归零 持续 N 拍（落地后自动上锁）。 */
-#define AFC7_AUTODISARM_FLIP_ACC_MSS    7.0f    /* 翻转加计阈值 (m/s^2) */
-#define AFC7_AUTODISARM_FLIP_STEPS      30U     /* 翻转持续拍数（50Hz 下 600ms） */
-#define AFC7_AUTODISARM_THR_LOW_STEPS   50U     /* 油门低位持续拍数（50Hz 下 1s） */
+ *   ② 油门低位关机：RC 油门归零 持续 N 拍。按「是否离地过」区分两个场景：
+ *      - 未离地（解锁后地面怠速）：2s 缓冲，避免手动解锁后慢推油门被误判上锁；
+ *      - 已离地过（正常落地后）：1s 快速上锁（油门收到底即上锁，无操作误判问题）。 */
+#define AFC7_AUTODISARM_FLIP_ACC_MSS         7.0f    /* 翻转加计阈值 (m/s^2) */
+#define AFC7_AUTODISARM_FLIP_STEPS           30U     /* 翻转持续拍数（50Hz 下 600ms） */
+#define AFC7_AUTODISARM_THR_LOW_STEPS_IDLE   100U    /* 未离地怠速油门低位拍数（50Hz 下 2s） */
+#define AFC7_AUTODISARM_THR_LOW_STEPS_LANDED 50U     /* 落地后油门低位拍数（50Hz 下 1s） */
 #define AFC7_AUTODISARM_THROTTLE_LOW_US 1200U   /* RC 油门归零阈值 */
 #define AFC7_AUTODISARM_THRUST_LOW      0.05f   /* 推力低位阈值 [0,1] */
 
@@ -314,11 +452,16 @@ static bool AutoDisarmCheck(const TImuData *imu, const uint16_t rcChUs[16], floa
         s_flipProtectCount = 0;
     }
 
-    /* ② 油门低位关机（落地后自动上锁） */
-    bool thrLow = (thrustSpNorm <= AFC7_AUTODISARM_THRUST_LOW) &&
-                  (rcChUs[AFC7_RC_CH_THROTTLE] < AFC7_AUTODISARM_THROTTLE_LOW_US);
+    /* ② 油门低位关机（油门归零 <1200）：手动模式油门直通推力，throttle<1200 即推力≈0。
+     *    不再单独判 thrustSpNorm，否则 s_hasLeftGround 修复后 thrustSpNorm 直通油门会把阈值
+     *    压到 <1050，导致松手(油门~1080)不触发。按「是否离地过」取不同拍数：
+     *    未离地怠速 4s 缓冲 / 落地后 1s 快速上锁。 */
+    bool thrLow = (rcChUs[AFC7_RC_CH_THROTTLE] < AFC7_AUTODISARM_THROTTLE_LOW_US);
+    (void)thrustSpNorm;
+    uint16_t thrLowSteps = s_hasLeftGround ? AFC7_AUTODISARM_THR_LOW_STEPS_LANDED
+                                           : AFC7_AUTODISARM_THR_LOW_STEPS_IDLE;
     if (thrLow) {
-        if (++s_thrLowCount >= AFC7_AUTODISARM_THR_LOW_STEPS) {
+        if (++s_thrLowCount >= thrLowSteps) {
             s_thrLowCount = 0;
             return true;
         }
@@ -393,11 +536,20 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
                         + imu->fAcc[1] * imu->fAcc[1]
                         + imu->fAcc[2] * imu->fAcc[2]);
 
-    /* 3. 更新 QGC 模式覆盖 + 模式分派 + 电机安控（与快环一致） */
+    /* 3. 刷新 RC 链路状态 + 更新 QGC 模式覆盖 + 模式分派 + 电机安控（与快环一致） */
+    UpdateRcLinkState();
     if (navCmd != NULL && navCmd->u32CmdSeq != 0U) {
         /* 仅收到过有效指令（u32CmdSeq != 0）才接受 QGC 模式覆盖；
-         * 上电 SHM 零值 u8FlyCtrlMode=0(ACRO) 会被误当 QGC 指令，须用流水号判别。 */
-        s_qgcFlyMode = navCmd->u8FlyCtrlMode;
+         * 上电 SHM 零值 u8FlyCtrlMode=0(ACRO) 会被误当 QGC 指令，须用流水号判别。
+         * 且仅当 RC 从未连接（!s_rcEverLinked）时才接受：RC 在位时主动抛弃 QGC 切换。 */
+        if (!s_rcEverLinked) {
+            s_qgcFlyMode = navCmd->u8FlyCtrlMode;
+        }
+    } else {
+        /* 无有效 QGC 指令（u32CmdSeq==0，如 A35 重启清 navCmd 后）→ 复位 QGC 模式覆盖。
+         * 否则 M33 复位后（DDR 不清）会读到上个会话残留的 u8FlyCtrlMode 并锁存，
+         * 造成 F3/F4（无 RC）被污染。 */
+        s_qgcFlyMode = AFC7_FLYMODE_NONE;
     }
     s_state.u8FlyMode  = ResolveFlyMode(rcChUs);
     s_state.bMotorSafe = (rcChUs[AFC7_RC_CH_MOTOR_SAFE] >= AFC7_RC_MODE_LOW_US);  /* SG 非向下=上电 */
@@ -462,9 +614,13 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
          * ① 上电水平静置检查完成（bSystemInit）；② 陀螺标校收敛（ARMED）；
          * ③ 初始倾角 < 20°。任一不满足则屏蔽 ARM（QGC ARM 与 RC 手势），DISARM 仍放行。 */
         bool bPreArmOk = s_state.bSystemInit &&
-                         (MemsImuCalibGetPhase() == MEMS_CALIB_PHASE_ARMED) &&
+                         (MemsImuCalibGetPhase() == PHASE_ARMED) &&
                          (fabsf(navState->fEulerRad[0]) < AFC7_ARM_MAX_TILT_RAD) &&
                          (fabsf(navState->fEulerRad[1]) < AFC7_ARM_MAX_TILT_RAD);
+#ifdef AFC7_OBS_SCEN_ARM
+        s_armDiagObs[6] = s_state.bSystemInit ? 1U : 0U;   /* GDB 观测：上电水平静置检查 */
+        s_armDiagObs[7] = bPreArmOk ? 1U : 0U;             /* GDB 观测：预检整体放行 */
+#endif
         if (!bPreArmOk) {
             if (armCmd == AFC7_ARMCMD_ARM) armCmd = AFC7_ARMCMD_NONE;
             bRcArmReq = false;   /* 预检未过：暂不放行 RC 解锁（锁存保持，标校继续推进） */
@@ -536,11 +692,19 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
         }
     }
     s_state.thrustSpNorm = thrustSpNorm;
+#ifdef AFC7_OBS_SCEN_ARM
+    {   /* GDB 观测：thrustSpNorm 位模式，判断推力计算是否正确（0x3F71C71C≈0.944 正常） */
+        uint32_t u;
+        memcpy(&u, &thrustSpNorm, sizeof(u));
+        s_armDiagObs[8] = u;
+    }
+#endif
 
     /* 9. 关中断原子下发速率稳定层指令（同核无锁桥，不走 SHM） */
     PublishRateStabCmd();
 
     /* 10. 观测 */
+#ifdef AFC7_OBS_SCEN_MIDLOOP
     s_midLoopObs[0]++;
     s_midLoopObs[1] = s_state.bGround ? 1U : 0U;
     s_midLoopObs[2] = s_state.bArmed ? 1U : 0U;
@@ -549,12 +713,49 @@ void AfcMotionCtrlLayerStepSlow(const TNavStateBus *navState, const TNavControlC
     s_midLoopObs[5] = (navCmd != NULL) ? navCmd->u8ArmCmd : 0U;
     s_midLoopObs[6] = s_state.u8FlyMode;   /* 观测当前飞行模式 */
     s_midLoopObs[7] = s_rcArmPending ? 1U : 0U;   /* 观测 RC 解锁锁存（外八字请求是否已锁存） */
+#endif
+
+#ifdef AFC7_OBS_SCEN_ARM
+    /* 解锁链路诊断：标校后四轴（比对 1700/1200 阈值，原始值见 g_rcChUs） */
+    s_armDiagObs[0] = rcChUs[AFC7_RC_CH_ROLL];
+    s_armDiagObs[1] = rcChUs[AFC7_RC_CH_PITCH];
+    s_armDiagObs[2] = rcChUs[AFC7_RC_CH_THROTTLE];
+    s_armDiagObs[3] = rcChUs[AFC7_RC_CH_YAW];
+#endif
+
+#ifdef AFC7_DIAG_CORRECTNESS_OBS
+    MotionCtrlObsRecord(rcChUs, navCmd);
+#endif
+
+#ifdef AFC7_OBS_MODE_TRACE
+    /* 10Hz 降采样记录仲裁状态时间历程（一次上电=一个窗口，满则停止） */
+    if (++s_modeTraceDiv >= AFC7_MODE_TRACE_DIV) {
+        s_modeTraceDiv = 0;
+        if (s_modeTraceW < AFC7_MODE_TRACE_LEN) {
+            volatile TModeTraceSample *t = &s_modeTrace[s_modeTraceW++];
+            t->u8FlyMode     = s_state.u8FlyMode;
+            t->u8RcLinkState = RcLinkStateCode();
+            t->u8SeNotInit   = (s_rcEverLinked && !s_seSeenLow) ? 1U : 0U;
+            t->u8Armed       = s_state.bArmed ? 1U : 0U;
+            t->u8NavCmdMode  = (navCmd != NULL) ? navCmd->u8FlyCtrlMode : 0xFFU;
+            t->u8Reserved    = 0U;
+            t->seUs = rcChUs[AFC7_RC_CH_FLYMODE_SE];
+            t->sbUs = rcChUs[AFC7_RC_CH_MISSION_SB];
+            t->scUs = rcChUs[AFC7_RC_CH_RTL_SC];
+        }
+    }
+#endif
 }
 
 void AfcMotionCtrlLayerGetState(TAfcMotionCtrlState *out)
 {
     if (out == NULL) return;
     *out = s_state;
+}
+
+bool AfcMotionCtrlLayerGetRcSeNotInit(void)
+{
+    return (s_rcEverLinked && !s_seSeenLow);   /* RC 已连但 CH6 SE 开机未回低档 */
 }
 
 void AfcMotionCtrlLayerUpdateParam(const TAfcMotionCtrlParam *newParam)

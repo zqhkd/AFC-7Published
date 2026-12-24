@@ -33,11 +33,19 @@
     static inline void AFC_DcacheCleanRange(uint32_t start, uint32_t end)      { (void)start; (void)end; }
     static inline void AFC_DcacheInvalidateRange(uint32_t start, uint32_t end) { (void)start; (void)end; }
 #else
-    /* DCACHE 按地址范围维护：start~end 闭区间 (字节寻址，硬件内部按 Cache Line 取整) */
+    /* DCACHE 按地址范围维护：start~end 闭区间 (字节寻址，硬件内部按 Cache Line 取整)。
+     * 【原子性铁律】整段「清标志→填地址→发命令→等结束」关中断执行：DCACHE 命令寄存器
+     *  (FCR/CMDRSADDRR/CMDREADDRR/CR) 是单一硬件单元，2kHz TIM12 的 DShot Clean 与 UART
+     *  IDLE 的 GPS/RC/MTF02 Invalidate 分属不同优先级，高优先级抢占会改写对方命令寄存器、
+     *  破坏正在进行的维护命令。关中断把整段做成原子操作，杜绝命令寄存器竞争。 */
     static inline void AFC_DCache_RangeCmd(uint32_t start, uint32_t end, uint32_t cmd)
     {
-        /* 清命令结束标志，收尾上一次维护 */
-        DCACHE_NS->FCR = DCACHE_FCR_CBSYENDF | DCACHE_FCR_CCMDENDF;
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+
+        /* 清命令结束/错误/全失效结束标志，收尾上一次维护。含 CERRF：否则一次命令出错后
+         * ERRF 常置，后续每条命令都在轮询首拍误判出错、提前退出，数据永不刷回。 */
+        DCACHE_NS->FCR = DCACHE_FCR_CBSYENDF | DCACHE_FCR_CERRF | DCACHE_FCR_CCMDENDF;
         /* 填起始/结束地址 */
         DCACHE_NS->CMDRSADDRR = start;
         DCACHE_NS->CMDREADDRR = end;
@@ -57,6 +65,8 @@
                 break;   /* 超时：放弃等待，避免整机挂死 */
             }
         }
+
+        __set_PRIMASK(primask);
     }
     /* =========================================================================
      * DMA 缓冲区一致性维护（UART RX / DShot 等普通 DDR 缓冲区，非 SHM 区）：
@@ -73,9 +83,12 @@
         AFC_DCache_RangeCmd(start, end, (0x2UL << DCACHE_CR_CACHECMD_Pos));
     }
 
-    /* 2026-11-22：DCACHE 已关闭(main.c 注释 AFC7_DCache_Enable)，SHM 直写 DDR、无缓存，
-       故 Clean/Invalidate 均置空，避免再进入 AFC_DCache_RangeCmd 的死等 CMDENDF 循环。
-       后续若重新开 DCACHE 并正确配 MPU/RIF，再恢复下面两行。 */
+    /* 【现状铁律 2026-12】DCACHE 已开(main.c 调用 AFC7_DCache_Enable)、MPU 关(DACCVIOL 阻断)，
+       SHM 区(VIRTIO_SHMEM 0x812F8000)默认可缓存。但该区是 RISAF/RIF 保护段，实测其上执行
+       DCACHE 维护命令 CMDENDF 永不置位（与 [[m33-mpu-virtio-shmem-daccviol]] 同一硬件层拦截），
+       故 SHM 的 Clean/Invalidate 保持空操作，跨核一致性目前靠 16KB DCACHE 高频换行写回"碰巧成立"
+       （已过全链路验收，脆弱但可用）。正确修法 = A35 设备树把 ipc_shmem 配 non-cacheable。
+       ⚠️ 勿盲目把下面两行恢复成 AFC_Dcache*Range —— 会把 SHM 区维护命令的 CMDENDF 死等带回来。 */
     #define SHM_DCACHE_CLEAN(addr, size)      ((void)0)
     #define SHM_DCACHE_INVALIDATE(addr, size) ((void)0)
     /* 中断临界区：PRIMASK 保存-恢复。ISR 内调用时 primask 本为 1，恢复后仍为 1，

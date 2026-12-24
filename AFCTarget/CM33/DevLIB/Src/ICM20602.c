@@ -15,8 +15,8 @@
 #include "main.h"                 /* SPI4_CS1_Pin / SPI4_CS1_GPIO_Port */
 #include "AFCSHMComm.h"           /* gp_AFC7ShmMap + SHMWriteData */
 #include "AFCSensSampRingBuff.h"  /* AFCSensorRingBuff_EnqueueFrame */
-#include "AFCTestTimePerformance.h"        /* DWT CYCCNT 周期埋点 (仅 ICM20602_TEST_TIME_STUB 开启时生效) */
-#include "AFCTestCorrectObs.h"   /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
+#include "AFCTestPerfObs.h"        /* DWT CYCCNT 周期埋点 (仅 ICM20602_TEST_TIME_STUB 开启时生效) */
+#include "AFCTestCorrObs.h"   /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
 #include <string.h>               /* memcpy */
 
 /* 定义于 AFCTask.c：DWT 周期计数器合成的微秒级硬时标 */
@@ -648,18 +648,18 @@ bool ICM20602_ReadData(void)
      * Temp  2 字节
      * Gyro  6 字节
      */
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
     uint8_t prevRaw[ICM20602_BURST_LEN];
     memcpy(prevRaw, s_spiRxBuf, ICM20602_BURST_LEN);   /* 存上一帧原始字节，供停滞检测 */
 #endif
     if (!ICM20602_BurstRead(ICM20602_REG_ACCEL_XOUT_H, s_spiRxBuf, ICM20602_BURST_LEN))
     {
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
         obs_corr[OBS_IDX_20602_READ_FAIL]++;
 #endif
         return false;
     }
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
     /* 相邻帧原始 SPI 字节完全一致 = 数据停滞（底层读取故障），应≈0 */
     if (memcmp(prevRaw, s_spiRxBuf, ICM20602_BURST_LEN) == 0) {
         obs_corr[OBS_IDX_20602_STALL_CNT]++;
@@ -693,7 +693,7 @@ bool ICM20602_ReadData(void)
      */
     ICM20602_PushRawToShm_Fast(&s_lastRawImu,stampUs);
 
-#ifdef AFC7_DIAG_CORRECTNESS_OBS
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_IMU_ARB)
     obs_corr[OBS_IDX_20602_READ_OK]++;
 #endif
     return true;

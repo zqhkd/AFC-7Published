@@ -28,6 +28,7 @@
 #include "AFCSHMComm.h"            /* AFC_DcacheInvalidateRange（DMA 缓冲读前失效） */
 #include "usart.h"                  /* SBusCom (huart3) */
 #include <string.h>
+#include "AFCTestCorrObs.h"      /* 排故场景观测开关 AFC7_OBS_SCEN_RC_UART */
 
 /* =========================================================================
  * 协议常量
@@ -63,7 +64,8 @@ static uint8_t  s_abRcRxBuf[RCCOM_MAX_RX_SIZE];  /* DMA 接收缓冲 */
 static uint8_t  s_eRcProtocol = RC_PROTO_SBUS;
 static uint16_t s_u16LostFrames = 0;             /* 错帧/校验失败累计 → u16LostFrames */
 
-/* 诊断观察变量（GDB/Live Watch 直读） */
+/* 诊断观察变量（GDB/Live Watch 直读；仅 AFC7_OBS_SCEN_RC_UART 开启时存在，声明统一归集于 AFCTestCorrObs.h） */
+#ifdef AFC7_OBS_SCEN_RC_UART
 volatile uint32_t g_rcIsrCnt   = 0;   /* ISR 进入次数（正常 ~100/s，风暴则上万） */
 volatile uint32_t g_rcIdleCnt  = 0;   /* IDLE 检测次数（正常 ≈ 帧率 ~100/s） */
 volatile uint32_t g_rcErrPe    = 0;   /* 校验错误 PE 累计（风暴源判据） */
@@ -73,6 +75,7 @@ volatile uint32_t g_rcByteCnt  = 0;
 volatile uint16_t g_rcFrameCnt = 0;
 volatile uint8_t  g_RcDbgRaw[64];
 volatile uint16_t g_RcDbgRawLen = 0;
+#endif
 volatile uint16_t g_rcChUs[16];
 volatile bool     g_bRcFailsafe = false;   /* 最近一帧失控标志（RcCommit 更新） */
 
@@ -187,7 +190,9 @@ static void RcCommit(const uint16_t us[16], uint8_t rssi, uint8_t failsafe)
         g_rcChUs[i] = us[i];   /* 诊断观察 */
     }
     g_bRcFailsafe = (failsafe != 0U);   /* M33 本机消费（解锁仲裁） */
+#ifdef AFC7_OBS_SCEN_RC_UART
     g_rcFrameCnt++;
+#endif
 }
 
 /* =========================================================================
@@ -236,13 +241,27 @@ uint16_t RcCalibrateUs(const TRcChCalib *c, uint16_t rawUs)
 
 void RcSetCalib(const TRcCalib *pCalib)
 {
-    /* 启动期装载（MainLoopTask / ReloadSysParamsFromShm 调用），控制环启动前完成，无需关中断。
-     * 若未来改为运行期热更新，需 __disable_irq 保护（与 RcGetCalibratedUs 的读竞争）。 */
+    /* 关中断保护：除启动期外，SysParamsReloadFromShmIfNeeded 也会在 A35 晚起时运行期装载，
+     * 与 RcGetCalibratedUs（250Hz 调度任务读 s_rcCalib）存在竞争，须原子覆盖。 */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     if (pCalib != NULL) {
         s_rcCalib = *pCalib;
     } else {
         RcCalibSetDefaults(&s_rcCalib);
     }
+    __set_PRIMASK(primask);
+}
+
+/* 板级默认 RC 标校：A35 未启动（SHM 分区1 rcCalib 无效）时的兜底配置。
+ * 与 A35 afc7Config.json 的 rcCalib 保持一致（当前板 pitch 通道物理反向 rev=1）；
+ * 逻辑方向正确，min/trim/max 精度可有偏差；换飞控板/遥控器时在此调整即可。 */
+void RcLoadBoardDefaultCalib(void)
+{
+    TRcCalib calib;
+    RcCalibSetDefaults(&calib);
+    calib.ch[AFC7_RC_CH_PITCH].u8Reversed = 1U;   /* 当前板 pitch 打"向下"输出高位，物理反向 */
+    RcSetCalib(&calib);
 }
 
 /* 油门通道标校（两点映射）：油门 0%~100% 非自回中，用 [min, max] 线性映射到 canonical [1000, 2000]，
@@ -492,6 +511,7 @@ static void RcParseReceived(uint32_t len)
     /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
     AFC_DcacheInvalidateRange((uint32_t)s_abRcRxBuf, (uint32_t)s_abRcRxBuf + RCCOM_MAX_RX_SIZE);
 
+#ifdef AFC7_OBS_SCEN_RC_UART
     g_rcByteCnt += len;
 
     /* 诊断：快照本次突发原始字节 */
@@ -500,6 +520,7 @@ static void RcParseReceived(uint32_t len)
         g_RcDbgRaw[i] = s_abRcRxBuf[i];
     }
     g_RcDbgRawLen = dlen;
+#endif
 
     /* HPDMA3 手动复位（禁止 HAL_UART_AbortReceive） */
     RcUartAbortRxManual();
@@ -521,6 +542,7 @@ static void RcParseReceived(uint32_t len)
  * ========================================================================= */
 void ProRcComRcvIRQ(void)
 {
+#ifdef AFC7_OBS_SCEN_RC_UART
     g_rcIsrCnt++;   /* 诊断：每次进入 USART3 中断计数 */
 
     /* 诊断：单次读 ISR 分项统计错误来源（读 ISR 不产生清除副作用，随后分支仍会正常清除） */
@@ -531,6 +553,7 @@ void ProRcComRcvIRQ(void)
         if ((isrDbg & USART_ISR_ORE)  != 0U) { g_rcErrOre++; }
         if ((isrDbg & USART_ISR_IDLE) != 0U) { g_rcIdleCnt++; }
     }
+#endif
 
     /* 1. 未初始化保护（热复位遗留中断）：关中断源防风暴，不碰 DMA */
     if ((SBusCom.hdmarx == NULL) || (!g_bUsedOfRc)) {
@@ -625,7 +648,7 @@ static bool RcUartReconfig(uint8_t proto)
 void initRc(void)
 {
     g_bUsedOfRc = false;
-    RcCalibSetDefaults(&s_rcCalib);   /* RC 通道校准缺省恒等，分区1 有效校准则在 ReloadSysParamsFromShm 覆盖 */
+    RcLoadBoardDefaultCalib();        /* 加载板级默认标校（A35 未启动时兜底），分区1 有效校准则在 ReloadSysParamsFromShm 覆盖 */
 
     /* 协议选择：唯一真源 A35 侧 afc7Config.json，经 SHM 分区1 T_SHM_SysParams 下发，
      * M33 启动期 ReloadSysParamsFromShm 缓存至 g_u8RcProtocol；AUTO(0)/越界回落 SBUS。 */

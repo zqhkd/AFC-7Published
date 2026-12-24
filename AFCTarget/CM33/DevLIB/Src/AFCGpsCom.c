@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include "usart.h"
+#include "AFCTestCorrObs.h"   /* 排故场景观测开关 AFC7_OBS_SCEN_GPS_UART */
 
 /* =========================================================================
  * 编译时配置: GPS解析模式选择
@@ -43,10 +44,12 @@ bool     g_bGpsUpdateFlg   = false;          // 数据更新标志
 bool     g_bGpsPpsSignal    = false;          // PPS秒脉冲
 
 GpsInf   g_sGpsInf;                          // 内部GPS导航信息
+#ifdef AFC7_OBS_SCEN_GPS_UART
 volatile uint32_t g_gpsIsrCnt = 0;           // 诊断：USART6 IDLE 中断进入次数 (GDB 直读，判定 RX 是否有数据)
 volatile uint32_t g_gpsByteCnt = 0;          // 诊断：DMA 累计接收字节数
 volatile uint8_t  g_GpsDbgRaw[128] = {0};    // 诊断：最近一次 IDLE 突发的前 128 字节原始 NMEA (GDB/Live Watch 直读，判字节是否刷新)
 volatile uint16_t g_GpsDbgRawLen = 0;        // 诊断：最近一次突发的字节数
+#endif
 static M33RingBuff_t g_GpsRingBuf;              // 静态无锁RingBuffer (替代AFC-6 malloc)
 #define GPS_RINGBUF_CAPACITY 1024U              // 字节流环形缓冲容量 (必须是 2 的幂次方)
 static uint8_t s_GpsRingStorage[GPS_RINGBUF_CAPACITY]; // 静态字节流存储池
@@ -369,12 +372,14 @@ static void GpsParseReceived(uint32_t len)
     /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
     AFC_DcacheInvalidateRange((uint32_t)g_sGpsComRxBuf, (uint32_t)g_sGpsComRxBuf + GpsCom_MAX_Rx_SIZE);
 
+#ifdef AFC7_OBS_SCEN_GPS_UART
     g_gpsByteCnt += len;   /* 诊断：累计 DMA 收到的字节数 */
 
     /* 诊断：快照本次突发的前 128 字节，供 GDB/Live Watch 直读原始 NMEA（判字节是否刷新） */
     uint16_t _dbgLen = (len < 128U) ? (uint16_t)len : 128U;
     for (uint16_t _i = 0; _i < _dbgLen; _i++) { g_GpsDbgRaw[_i] = g_sGpsComRxBuf[_i]; }
     g_GpsDbgRawLen = _dbgLen;
+#endif
 
     /* MP2 HPDMA3: HAL_UART_AbortReceive→HAL_DMA_Abort 会死等 SUSPF，改用手动 DMA 复位 */
     GpsUartAbortRxManual();
@@ -413,7 +418,9 @@ void ProGpsComRcvIRQ(void)
     uint32_t cr1its   = READ_REG(GpsCom.Instance->CR1);
     bool bClearOverFlag = true;
 
+#ifdef AFC7_OBS_SCEN_GPS_UART
     g_gpsIsrCnt++;   /* 诊断：每次进入 USART6 中断计数 */
+#endif
 
     /* 1. 未初始化保护（热复位遗留中断）：关中断源防风暴，不碰 DMA */
     if ((GpsCom.hdmarx == NULL) || (!g_bUsedOfGps)) {

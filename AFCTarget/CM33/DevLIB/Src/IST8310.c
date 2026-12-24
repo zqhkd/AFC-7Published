@@ -75,9 +75,6 @@ static inline int16_t IST8310_Le16(const uint8_t *p)
     return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-  /* 临时调试：捕获 I2C2 失败原因，验证完删除 */
-  volatile uint32_t obs_i2c[4];
-  
 /* ======================= 公开接口 ======================= */
 bool initIST8310(void)
 {
@@ -95,11 +92,6 @@ bool initIST8310(void)
 
     /* 上电自检：WHO_AM_I == 0x10 */
     if (!IST8310_ReadReg(IST8310_REG_WIA, &wia) || wia != IST8310_WHOAMI_VALUE) {
-      obs_i2c[0] = hi2c2.ErrorCode;            /* HAL_I2C_ERROR_* */
-      obs_i2c[1] = hi2c2.Instance->ISR;        /* 原始状态寄存器 */
-      obs_i2c[2] = HAL_GetTick();              /* 确认 uwTick 在走 */
-      obs_i2c[3] = (uint32_t)wia;
-      (void)obs_i2c;
       return false;
     }
 

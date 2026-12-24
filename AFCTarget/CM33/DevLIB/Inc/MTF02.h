@@ -51,13 +51,7 @@ typedef struct {
  * ========================================================================= */
 extern bool g_bUsedOfMTF02;   /* MTF02 驱动可用标志 (initMTF02 后置 true) */
 
-/* 诊断观察变量 (GDB/Live Watch 直读，判定 RX 是否有数据/是否刷新) */
-extern volatile uint32_t g_mtf02IsrCnt;     /* UART4 IDLE 中断进入次数 */
-extern volatile uint32_t g_mtf02ByteCnt;    /* DMA 累计接收字节数 */
-extern volatile uint32_t g_mtf02FrameCnt;   /* 有效帧累计 */
-extern volatile uint32_t g_mtf02ChkErrCnt;  /* 校验/溢出错误累计 */
-extern volatile uint8_t  g_mtf02DbgRaw[64]; /* 最近一帧原始字节 */
-extern volatile uint16_t g_mtf02DbgRawLen;  /* 最近一帧字节数 */
+/* 诊断观察变量声明已统一归集到 AFCTestCorrObs.h（AFC7_OBS_SCEN_MTF02 门控） */
 
 /* =========================================================================
  * 三大公开接口 (对齐 ICM42688 / AFCGpsCom 范式)

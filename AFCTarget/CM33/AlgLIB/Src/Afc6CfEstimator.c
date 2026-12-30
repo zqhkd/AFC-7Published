@@ -26,10 +26,11 @@
 #define RAD_TO_DEG    57.29577951308232f
 
 /* 磁力计磁航向门控阈值（地球磁场总强度 0.25~0.65 Gauss，装机后按实测量标定）
- * 门控以水平磁分量为主：航向只依赖水平分量，Z 轴硬磁偏置不污染水平航向判据。
- * 总场仅作"无场/断线"下限检查，不再设上限（Z 硬磁偏置会虚抬总场模长）。
- * TODO：尽快补硬磁(硬铁)偏置标定，标定后可恢复总场上限门控（见 §2.4.1）。 */
+ * 门控四重：总场上下限 + 水平分量上下限。
+ * 总场上限 MAG_MAX_GAUSS 于 V2.08.261227 磁标定补偿（MemsMagCalib）落地后恢复——
+ *   标定后硬磁偏置已修正（总场 ~0.5G）通过，未标定硬磁偏置（~1.39G）被拒退回纯陀螺。 */
 #define MAG_MIN_GAUSS         0.20f   /* 总场下限（Gauss，低于视为无场/断线） */
+#define MAG_MAX_GAUSS         0.70f   /* 总场上限（Gauss，超限视为未标定硬磁偏置/异常） */
 #define MAG_MAX_HORIZ_GAUSS   0.60f   /* 水平磁分量上限（Gauss，地磁水平≤~0.6，超限视为水平硬磁干扰） */
 #define MAG_MIN_HORIZ_GAUSS   0.05f   /* 水平磁分量下限（避免近磁极/大倾角航向无意义） */
 #define MAG_MAX_AGE_US       200000U  /* 磁力计量测最大有效年龄（200ms，50Hz 到达容忍丢帧） */
@@ -114,7 +115,7 @@ static float MagTiltCompensatedHeading(const float mag[3], float roll, float pit
 {
     float mx = mag[0], my = mag[1], mz = mag[2];
 
-    /* 门控：水平磁分量为主（航向只依赖水平分量），总场仅作"无场"下限 */
+    /* 门控：总场上下限 + 水平分量上下限（磁标定补偿落地后恢复总场上限，防未标定硬磁偏置） */
     float len = sqrtf(mx * mx + my * my + mz * mz);
 
     float cr = cosf(roll),  sr = sinf(roll);
@@ -125,6 +126,7 @@ static float MagTiltCompensatedHeading(const float mag[3], float roll, float pit
 
     float horizLen = sqrtf(magNorth * magNorth + magEast * magEast);
     bool valid = (len >= MAG_MIN_GAUSS)                /* 总场下限：防断线/无场 */
+              && (len <= MAG_MAX_GAUSS)                /* 总场上限：防未标定硬磁偏置/异常 */
               && (horizLen >= MAG_MIN_HORIZ_GAUSS)     /* 水平分量下限：防近磁极 */
               && (horizLen <= MAG_MAX_HORIZ_GAUSS);    /* 水平分量上限：防水平硬磁干扰 */
     if (pValid != NULL) *pValid = valid;

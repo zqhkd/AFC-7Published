@@ -23,6 +23,7 @@
  *   6. 通道反向/行程不再硬编码到特定遥控器，统一输出标准 PWM us。
  *****************************************************************************/
 #include "AFCRcCom.h"
+#include "AFC7FaultCheck.h"        /* AFC7_FaultCheckRc —— RC 通道越界硬故障检测 */
 #include "AFCSensSampRingBuff.h"   /* AFCSensorRingBuff_SetRcData */
 #include "AFC7BoardConfig.h"       /* g_u8RcProtocol (SHM 分区1 下发缓存) + AFC7_RCIN_HW_INVERTER (板级反相器) */
 #include "AFCSHMComm.h"            /* AFC_DcacheInvalidateRange（DMA 缓冲读前失效） */
@@ -72,12 +73,12 @@ volatile uint32_t g_rcErrPe    = 0;   /* 校验错误 PE 累计（风暴源判�
 volatile uint32_t g_rcErrFe    = 0;   /* 帧错误 FE 累计（风暴源判据） */
 volatile uint32_t g_rcErrOre   = 0;   /* 溢出 ORE 累计（风暴源判据） */
 volatile uint32_t g_rcByteCnt  = 0;
-volatile uint16_t g_rcFrameCnt = 0;
 volatile uint8_t  g_RcDbgRaw[64];
 volatile uint16_t g_RcDbgRawLen = 0;
 #endif
 volatile uint16_t g_rcChUs[16];
-volatile bool     g_bRcFailsafe = false;   /* 最近一帧失控标志（RcCommit 更新） */
+volatile uint16_t g_rcFrameCnt = 0;        /* 本 boot 有效帧累计（生产依赖：控制权仲裁新鲜度 + 故障检测，勿入 OBS 门控） */
+volatile bool     g_bRcFailsafe = false;   /* 统一失控/失联标志：RcCommit 按帧内 flags 置/清，FaultCheck 按帧超时置 */
 
 /* =========================================================================
  * 载荷位域结构（严格对齐 Betaflight，packed 保证 wire-format 一致）
@@ -188,11 +189,10 @@ static void RcCommit(const uint16_t us[16], uint8_t rssi, uint8_t failsafe)
 
     for (uint8_t i = 0; i < 16; i++) {
         g_rcChUs[i] = us[i];   /* 诊断观察 */
+        AFC7_FaultCheckRc(i, us[i]);   /* 硬故障检测：通道越界（边沿触发上报分区13） */
     }
     g_bRcFailsafe = (failsafe != 0U);   /* M33 本机消费（解锁仲裁） */
-#ifdef AFC7_OBS_SCEN_RC_UART
-    g_rcFrameCnt++;
-#endif
+    g_rcFrameCnt++;                     /* 有效帧累计（生产依赖，勿入 OBS 门控） */
 }
 
 /* =========================================================================
@@ -333,8 +333,10 @@ static void RcParseSbus(const uint8_t* data, uint32_t len)
         us[14] = RcSbusChToUs(ch->chan14);
         us[15] = RcSbusChToUs(ch->chan15);
 
-        /* bit2=信号丢失, bit3=失控保护 → 任一置位即报失控 */
-        uint8_t failsafe = (ch->flags & (SBUS_FLAG_FAILSAFE | SBUS_FLAG_SIGNAL_LOSS)) ? 1U : 0U;
+        /* bit3=失控保护(failsafe active，发射机关机) → 置位即报失控。
+         * 注意：bit2=信号丢失(frame dropped) 是「丢帧/重复上帧」的链路质量指示，重连期间可能滞留，
+         * 会导致「未开机」恢复不回去，故不作为失控判据。 */
+        uint8_t failsafe = (ch->flags & SBUS_FLAG_FAILSAFE) ? 1U : 0U;
         RcCommit(us, 0, failsafe);   /* SBUS 帧内无 RSSI，置 0 */
         return;
     }
@@ -382,8 +384,9 @@ static void RcParseCrsf(const uint8_t* data, uint32_t len)
             us[14] = RcCrsfChToUs(ch->chan14);
             us[15] = RcCrsfChToUs(ch->chan15);
 
-            /* CRSF 0x16 帧不含 RSSI/失控位：RSSI 需解析 0x14 链路统计帧（当前未实现），
-             * 失控保护由系统级帧超时判定（控制层接入时补）。 */
+            /* CRSF 0x16 帧不含 flags 字节：无 RSSI、无失控位。RSSI 需解析 0x14 链路统计帧
+             * （当前未实现，置 0）；失控由系统级帧超时判定——AFC7_FaultCheckFreshness 按 2s
+             * 无帧置 g_bRcFailsafe，SBusRC_ReadAndPush 据此上行 u8FailsafeStatus。 */
             RcCommit(us, 0, 0);
             return;
         }
@@ -462,7 +465,7 @@ static void RcParseFport(const uint8_t* data, uint32_t len)
         us[14] = RcSbusChToUs(ch->chan14);
         us[15] = RcSbusChToUs(ch->chan15);
 
-        uint8_t failsafe = (ch->flags & (SBUS_FLAG_FAILSAFE | SBUS_FLAG_SIGNAL_LOSS)) ? 1U : 0U;
+        uint8_t failsafe = (ch->flags & SBUS_FLAG_FAILSAFE) ? 1U : 0U;   /* 同 SBUS：仅 bit3 判失控 */
         uint8_t rssi     = f[2 + 23];   /* payload = SbusChannels_t(23) + rssi(1) */
         RcCommit(us, rssi, failsafe);
         return;

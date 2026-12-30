@@ -95,13 +95,17 @@ typedef struct {
     float    gyroScale[9];  /**< 陀螺 3×3 补偿矩阵 (SHM 静态，缺省单位阵) */
     float    varTol;        /**< 陀螺零偏收敛方差阈值 (SHM 静态，0 表示沿用缺省) */
     float    gyroBias[3];   /**< 陀螺动态零偏 (状态机产出，ARMED 生效) */
+    float    gyroStaticBias[3]; /**< 陀螺静态零偏 (SHM fGyroBias，起飞前窗口生效) */
     MemsGyroBiasCalibState gyroCalib;  /**< 陀螺零偏窗口状态 */
 } MemsImuCompCtx;
 
 /** @brief 初始化双路补偿上下文 + 状态机（回到 STANDBY，加计矩阵缺省单位阵） */
 void MemsImuCalibInit(void);
 
-/** @brief 按惯组载入 SHM 静态标定参数（加计零偏 + 加计/陀螺 3×3 矩阵；fGyroBias 静态第一轨预留不应用）
+/** @brief 按惯组载入 SHM 静态标定参数（加计零偏 + 加计/陀螺 3×3 矩阵 + 陀螺静态零偏 fGyroBias）
+ *
+ *  陀螺静态零偏 fGyroBias 用于 M33 启动后至解锁（起飞前）窗口；解锁完成（ARMED）后
+ *  自动切换为状态机锁存的动态零偏（第二轨），静态零偏仅作起飞前补偿。
  *
  *  @param id     IMU 身份（MEMS_IMU_42688 / MEMS_IMU_20602），每惯组独立一份
  *  @param pCalib 指向该惯组的标定参数 (TImuCalib)

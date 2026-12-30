@@ -18,7 +18,7 @@
 #include "tim.h"           /* htim1/htim2/htim8 —— 展开 AFC7_MOTOR_TIM_CH_TABLE 用 */
 #include "AFCSHMComm.h"    /* gp_AFC7ShmMap + SHMReadData —— 分区1 机架电机配置读取 */
 #include "AFC7BoardDefaults.h"  /* Afc7MotorCfgBoardDefaults —— 无 SHM 时的板级默认混控配置 */
-#include "AFCShmCommon.h"  /* shmWriteGlobalFault / MODULE_ID_MOTOR / FAULT_CODE_* —— 全局故障上报 */
+#include "AFCShmCommon.h"  /* shmWriteGlobalFault + AFC_FAULT_* 32-bit 故障码 —— 全局故障上报 */
 #include "stm32mp2xx.h"    /* __get_PRIMASK / __disable_irq / __set_PRIMASK —— 测试请求写临界区 */
 #include <string.h>
 #include "AFCTestCorrObs.h"  /* 排故场景观测开关 AFC7_OBS_SCEN_MOTOR */
@@ -201,16 +201,13 @@ static MotorInstance_t *motorFindInstance(TIM_HandleTypeDef *htim, uint32_t timC
     return NULL;
 }
 
-/* 全局故障上报：累加失败计数 + 写入 SHM 全局故障队列 */
-static void motorReportFault(uint8_t ch, uint8_t faultCode, const char *szMsg)
+/* 全局故障上报：累加失败计数 + 写入 SHM 全局故障队列（32-bit 故障码） */
+static void motorReportFault(uint8_t ch, uint16_t faultType, const char *szMsg)
 {
 #ifdef AFC7_OBS_SCEN_MOTOR
     g_initMotorFailCnt++;
 #endif
-    /* 【排故】暂时注释 SHM 上报，隔离 shmWriteGlobalFault 是否为异常根因；
-     *   验证无误后再恢复下面这一行。 */
-    (void)ch; (void)faultCode; (void)szMsg;
-    shmWriteGlobalFault(MODULE_ID_MOTOR, ch, faultCode, szMsg);
+    shmWriteGlobalFault(AFC_FAULT(AFC_FAULT_SEG_MOTOR, ch, faultType), szMsg);
 }
 
 /* ======================= DShot 纯帧编码（CRC4 标准算法，无软循环） ======================= */
@@ -255,12 +252,12 @@ static bool motorTimGroupCheck(TIM_HandleTypeDef *htim, MotorProtoType_t proto, 
         }
         /* 规则2：同一个 htim 不允许同时存在 PWM 和 DShot 通道 */
         if (s_timGroups[i].u8Proto != (uint8_t)proto) {
-            motorReportFault(ch, FAULT_CODE_TIM_CONFLICT, "同定时器不能混用PWM与DShot");
+            motorReportFault(ch, AFC_FAULT_TYPE_CFG_TIM_CONFLICT, "同定时器不能混用PWM与DShot");
             return false;
         }
         /* 规则1：同一个 htim 下所有 PWM 通道频率必须完全一致 */
         if (proto == MOTOR_PWM && s_timGroups[i].u16FreqHz != u16FreqHz) {
-            motorReportFault(ch, FAULT_CODE_TIM_CONFLICT, "同定时器PWM频率配置冲突");
+            motorReportFault(ch, AFC_FAULT_TYPE_CFG_TIM_CONFLICT, "同定时器PWM频率配置冲突");
             return false;
         }
         return true;
@@ -594,19 +591,19 @@ static bool initMotorCommon(uint8_t ch, MotorProtoType_t proto, bool bIsServo, T
 {
     /* 1. 参数合法性校验 */
     if (ch >= MOTOR_CH_MAX || htim == NULL || htim->Instance == NULL) {
-        motorReportFault(ch, FAULT_CODE_HW_NULL_HANDLE, "定时器句柄为空");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_NULL_HANDLE, "定时器句柄为空");
         return false;
     }
     if (proto != MOTOR_PWM && proto != MOTOR_DSHOT) {
-        motorReportFault(ch, FAULT_CODE_PARAM_INVALID, "非法协议类型");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "非法协议类型");
         return false;
     }
     if (proto == MOTOR_PWM && u16MinUs >= u16MaxUs) {
-        motorReportFault(ch, FAULT_CODE_PARAM_INVALID, "PWM脉宽上下限非法");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "PWM脉宽上下限非法");
         return false;
     }
     if (proto == MOTOR_PWM && (u16FreqHz < MOTOR_PWM_FREQ_MIN_HZ || u16FreqHz > MOTOR_PWM_FREQ_MAX_HZ)) {
-        motorReportFault(ch, FAULT_CODE_RATE_INVALID, "PWM频率越界");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_RATE_INVALID, "PWM频率越界");
         return false;
     }
     if (proto == MOTOR_DSHOT
@@ -614,13 +611,13 @@ static bool initMotorCommon(uint8_t ch, MotorProtoType_t proto, bool bIsServo, T
         && u16DShotRate != MOTOR_DSHOT_RATE_300
         && u16DShotRate != MOTOR_DSHOT_RATE_600
         && u16DShotRate != MOTOR_DSHOT_RATE_1200) {
-        motorReportFault(ch, FAULT_CODE_RATE_INVALID, "DShot速率非法");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_RATE_INVALID, "DShot速率非法");
         return false;
     }
 
     const MotorOps_t *ops = motorOpsForProto(proto);
     if (ops == NULL) {
-        motorReportFault(ch, FAULT_CODE_PARAM_INVALID, "非法协议类型");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "非法协议类型");
         return false;
     }
 
@@ -653,7 +650,7 @@ static bool initMotorCommon(uint8_t ch, MotorProtoType_t proto, bool bIsServo, T
     /* 5. 初始化 */
     if (!ops->init(htim, timCh)) {
         memset(inst, 0, sizeof(*inst));
-        motorReportFault(ch, FAULT_CODE_TIMEOUT, "定时器初始化失败");
+        motorReportFault(ch, AFC_FAULT_TYPE_CFG_TIMEOUT, "定时器初始化失败");
         return false;
     }
 
@@ -715,7 +712,7 @@ static bool initMotorByParams(uint8_t actuator, const MotorTypeParams_t *p)
 {
     uint8_t physCh = motorResolvePhysCh(actuator);
     if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-        motorReportFault(actuator, FAULT_CODE_PARAM_INVALID, "执行器编号越界/未映射物理通道");
+        motorReportFault(actuator, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "执行器编号越界/未映射物理通道");
         return false;
     }
     const MotorTimCh_t *bc = &g_motorBoardTimChMap[physCh];
@@ -732,7 +729,7 @@ bool initMotorDefault(uint8_t actuator)
 bool initMotorType(uint8_t actuator, EMotorTypType_t typ)
 {
     if (typ >= AFC_MOTOR_TYP_COUNT) {
-        motorReportFault(actuator, FAULT_CODE_PARAM_INVALID, "非法电机类型");
+        motorReportFault(actuator, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "非法电机类型");
         return false;
     }
     return initMotorByParams(actuator, &s_motorTypeParams[typ]);
@@ -745,7 +742,7 @@ bool initMotorDshotKbps(uint8_t actuator, EMotorTypType_t typ, uint16_t dshotKbp
     (void)typ;
     uint8_t physCh = motorResolvePhysCh(actuator);
     if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-        motorReportFault(actuator, FAULT_CODE_PARAM_INVALID, "执行器编号越界/未映射物理通道");
+        motorReportFault(actuator, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "执行器编号越界/未映射物理通道");
         return false;
     }
     const MotorTimCh_t *bc = &g_motorBoardTimChMap[physCh];
@@ -758,7 +755,7 @@ bool initMotorPwmCustom(uint8_t actuator, EMotorTypType_t typ, uint16_t freq, ui
      * freq/minUs/maxUs 显式指定，initMotorCommon 内部校验合法性。 */
     uint8_t physCh = motorResolvePhysCh(actuator);
     if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-        motorReportFault(actuator, FAULT_CODE_PARAM_INVALID, "执行器编号越界/未映射物理通道");
+        motorReportFault(actuator, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "执行器编号越界/未映射物理通道");
         return false;
     }
     const MotorTimCh_t *bc = &g_motorBoardTimChMap[physCh];
@@ -901,7 +898,7 @@ static bool initMotorFromCfgEntry(uint8_t actuator, const TMotorOutCfg *m)
         case AFC_SERVO_PWM_400HZ:
             return initMotor(actuator, (EMotorTypType_t)m->u8Proto);
         default:
-            motorReportFault(actuator, FAULT_CODE_PARAM_INVALID, "非法电机输出类型");
+            motorReportFault(actuator, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "非法电机输出类型");
             return false;
     }
 }
@@ -955,7 +952,7 @@ void readMotorFromShm(void)
     for (uint8_t i = 0U; i < cnt; i++) {
         uint8_t physCh = s_motorCfg.motor[i].u8PhysCh;
         if (physCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-            motorReportFault(i, FAULT_CODE_PARAM_INVALID, "物理通道索引越界");
+            motorReportFault(i, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "物理通道索引越界");
             continue;   /* 非法配置：不更新映射，标校位保持 0 */
         }
         s_actuatorPhysCh[i] = physCh;   /* 逻辑执行器编号 i → 物理通道 physCh */
@@ -990,7 +987,7 @@ bool bInitMotorAllFromCfg(void)
             continue;   /* 未使用：不初始化 */
         }
         if (s_motorCfg.motor[i].u8PhysCh >= AFC7_MOTOR_TIM_CH_COUNT) {
-            motorReportFault(i, FAULT_CODE_PARAM_INVALID, "物理通道索引越界");
+            motorReportFault(i, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "物理通道索引越界");
             bAllOk = false;
             continue;
         }

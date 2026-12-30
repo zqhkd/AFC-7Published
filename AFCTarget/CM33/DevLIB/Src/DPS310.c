@@ -13,7 +13,9 @@
 #include "main.h"            /* SPI4_CS1_Pin / SPI4_CS1_GPIO_Port + SPI4_CS2_* */
 #include "AFC7BoardConfig.h" /* DPS310_SPI_INSTANCE / DPS310_CS_PORT/PIN / 超时 */
 #include "AFCSHMComm.h"      /* gp_AFC7ShmMap + SHMWriteData */
+#include "AFCTestCorrObs.h"  /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
 #include "stm32mp2xx.h"      /* DWT->CYCCNT / __disable_irq / __DSB / SPI_TypeDef */
+#include <string.h>          /* memcpy / memcmp */
 #include <math.h>            /* expf / logf */
 
 /* 定义于 AFCTask.c：DWT 周期计数器合成的微秒级硬时标 */
@@ -91,8 +93,8 @@ static void DPS310_CS(bool bAssert)
  *   预装 2 字节 (地址 + 1 时钟)，随后每收 1 字节补发 1 字节，在途字节恒 <= 2。
  *   全事务期间关中断，防止 2kHz 中断里的 ICM20602 读抢占本总线。
  *
- *   单次耗时估算 (8.3125MHz)：1 地址 + 6 数据 = 7B ≈ 6.7us 纯串行，
- *   叠加 CS 翻转与循环开销后关中断窗口 ≈ 8~12us。
+ *   单次耗时估算 (2.08MHz)：1 地址 + 6 数据 = 7B ≈ 27us 纯串行，
+ *   叠加 CS 翻转与循环开销后关中断窗口 ≈ 30~35us。
  */
 static bool DPS310_ReadRegs(uint8_t reg, uint8_t *pData, uint16_t len)
 {
@@ -173,19 +175,30 @@ abort:
 
 static bool DPS310_ReadReg(uint8_t reg, uint8_t *pVal)
 {
-    return DPS310_ReadRegs(reg, pVal, 1U);
+    /* 单字节读与 ICM20602_ReadReg 同源：HAL 1 地址 + 1 时钟，片选互斥由 DPS310_CS 保证 */
+    uint8_t addr = (uint8_t)(reg | DPS310_SPI_READ);
+    uint8_t val  = 0U;
+    DPS310_CS(true);
+    if (HAL_SPI_Transmit(s_bus.hspi, &addr, 1U, DPS310_SPI_TIMEOUT_MS) != HAL_OK) {
+        DPS310_CS(false);
+        return false;
+    }
+    if (HAL_SPI_Receive(s_bus.hspi, &val, 1U, DPS310_SPI_TIMEOUT_MS) != HAL_OK) {
+        DPS310_CS(false);
+        return false;
+    }
+    DPS310_CS(false);
+    *pVal = val;
+    return true;
 }
 
 static void DPS310_WriteReg(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = { (uint8_t)(reg & ~DPS310_SPI_READ), val };
 
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
     DPS310_CS(true);
     (void)HAL_SPI_Transmit(s_bus.hspi, buf, 2U, DPS310_SPI_TIMEOUT_MS);
     DPS310_CS(false);
-    __set_PRIMASK(primask);
 }
 
 /* ======================= 标定系数解析 ======================= */
@@ -290,21 +303,35 @@ bool initDPS310(void)
 bool DPS310_ReadData(void)
 {
     static uint8_t s_baroSetDelay = 0U;
+    static uint8_t s_spiRxBuf[6];   /* 静态接收缓冲（对齐 ICM20602 s_spiRxBuf，供停滞检测） */
 
     if (!g_bUsedOfDPS310) {
         return false;
     }
 
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_BARO)
+    uint8_t prevRaw[6];
+    memcpy(prevRaw, s_spiRxBuf, 6U);   /* 存上一帧原始字节，供停滞检测 */
+#endif
+
     /* 1. 突发读压力+温度共 6 字节（0x00~0x05 连续，单次 CS 事务，最小化关中断窗口） */
-    uint8_t buf[6];
-    if (!DPS310_ReadRegs(DPS310_REG_PRESS, buf, 6U)) {
+    if (!DPS310_ReadRegs(DPS310_REG_PRESS, s_spiRxBuf, 6U)) {
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_BARO)
+        obs_corr[OBS_IDX_DPS310_READ_FAIL]++;
+#endif
         return false;
     }
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_BARO)
+    /* 相邻帧原始 SPI 字节完全一致 = 数据停滞（底层读取故障），应≈0 */
+    if (memcmp(prevRaw, s_spiRxBuf, 6U) == 0) {
+        obs_corr[OBS_IDX_DPS310_STALL_CNT]++;
+    }
+#endif
 
     /* 2. 大端解包（DPS310 输出 MSB 在前） */
-    int32_t press = ((int32_t)buf[2]) + ((int32_t)buf[1] << 8) + ((int32_t)buf[0] << 16);
+    int32_t press = ((int32_t)s_spiRxBuf[2]) + ((int32_t)s_spiRxBuf[1] << 8) + ((int32_t)s_spiRxBuf[0] << 16);
     press = (press & 0x800000) ? (0xFF000000 | press) : press;
-    int32_t temp  = ((int32_t)buf[5]) + ((int32_t)buf[4] << 8) + ((int32_t)buf[3] << 16);
+    int32_t temp  = ((int32_t)s_spiRxBuf[5]) + ((int32_t)s_spiRxBuf[4] << 8) + ((int32_t)s_spiRxBuf[3] << 16);
     temp  = (temp  & 0x800000) ? (0xFF000000 | temp)  : temp;
 
     float pressure, temperature;
@@ -343,6 +370,10 @@ bool DPS310_ReadData(void)
                  (const void *)&s_lastBaro,
                  sizeof(TBaroData),
                  stampUs);
+
+#if defined(AFC7_DIAG_CORRECTNESS_OBS) && defined(AFC7_OBS_BARO)
+    obs_corr[OBS_IDX_DPS310_READ_OK]++;
+#endif
 
     return true;
 }

@@ -185,7 +185,11 @@ typedef struct __attribute__((packed)) {
     uint16_t  u16MotorCalibMask;   // 电调/舵机标校掩码：bit i=1 已标校(或固定类型无需标校)；0=未标校用默认值（QGC 据此提醒）
     uint8_t   u8ConfigSource;      // 配置来源位图 AFC7_CFGSRC_*（默认 vs A35）
     uint8_t   u8FlyMode;           // M33 仲裁后的当前飞行模式 EAfc7FlyMode（上行 QGC 回显，替换原 u8Reserved 占位）
-} TM33StatusStru;               // 48 → 88B
+    uint32_t  u32SensorPresentMask; // 传感器「在位/已配置」位图 AFC7_SENSOR_BIT_*（I2C/SPI=自检通过，UART=驱动已配置）
+    uint32_t  u32SensorEnabledMask; // 传感器「已连接」位图 AFC7_SENSOR_BIT_*（UART=收到过帧，I2C/SPI=恒等于 present）
+    uint32_t  u32SensorFaultMask;   // 传感器故障位图 AFC7_SENSOR_BIT_*（越界/异常，健康 = present & ~fault）
+    uint32_t  u32Reserved;          // 4B 补齐到 8 字节对齐
+} TM33StatusStru;               // 48 → 88 → 96 → 104B
 
 // 4. 传感器数据结构体
 //    为保证 8 字节硬对齐，所有 u64TimeSampleUs 必须置于结构体首位，

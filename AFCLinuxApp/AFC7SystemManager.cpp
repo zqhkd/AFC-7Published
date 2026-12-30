@@ -101,9 +101,6 @@ constexpr uint32_t kFwVersion  =
     (static_cast<uint32_t>(kFwVerPatch) << 8)  |
     static_cast<uint32_t>(kFwVerType);
 
-constexpr uint64_t kCalGyroDurationUs = 2000000ULL;   // 陀螺仪标定时长 (2 秒)
-constexpr uint64_t kMagCalDurationUs  = 4000000ULL;   // 罗盘标定时长 (4 秒，50Hz 遥测循环驱动进度)
-constexpr uint64_t kAccelCalPosDurationUs = 1500000ULL; // 加速度计校准每位置 1.5 秒
 constexpr uint64_t kLevelCalDurationUs    = 2000000ULL; // 水平校准时长 (2 秒)
 
 // 阶段 1.6：AFC-7 板卡识别 ID (AUTOPILOT_VERSION 伪装字段)。
@@ -117,6 +114,7 @@ constexpr uint16_t kAfcVendorId = 0x3838U;
 // 应答存在时序竞争；周期广播 1.14.4 可「压倒」内置 0.0.0，确保 QGC 稳定读到现代版本。
 constexpr uint64_t kVersionBroadcastPeriodUs = 200000ULL;   // 5Hz
 constexpr uint64_t kSysStatusBroadcastPeriodUs = 200000ULL; // 5Hz (修复3：手动 SYS_STATUS 广播周期)
+constexpr uint64_t kStatusResendPeriodUs    = 30000000ULL;  // 30s：周期重发「状态类」STATUSTEXT（配置来源/RC-SE 告警），QGC 任意时刻连接都能看到
 
 #ifdef AFC7_LINUX_APP_FUN_TEST
 constexpr int      kTestInjectPeriodMs = 20;    // 测试态 M33 心跳模拟注入周期 (50Hz)
@@ -564,18 +562,25 @@ bool AFC7SystemManager::Init() {
     // 0. 载入无人机配置 (afc7Config.json：方向 + 遥控 + 机架电机) 作为 RAM 初值。
     //    必须在提供 MAVLink 参数与写 SHM 分区1 之前完成。
     LoadUavConfig();
+    // 0.5 载入传感器标定参数 (afc7SensorCalib.json)：先写缺省单位阵，再覆盖 JSON。
+    InitSensorCalibrationDefaults();
+    (void)LoadSensorCalibration();
 
     // 1. mmap 32KB 共享内存 (0x812F9000)。失败不致命：仅禁用指令下发，遥测仍可用。
     m_shmReady = AFC7SharedMemMap_Init();
     if (m_shmReady.load()) {
         // 启动阶段清零 IPC 载荷镜像，此后不再动态分配
         memset(&s_ipcPayloadMirror, 0, sizeof(s_ipcPayloadMirror));
+        // 把本地标定参数写入镜像的 calibParams（分区9 载荷首字段）
+        s_ipcPayloadMirror.calibParams = m_sensorCalib;
         // 以载入的配置覆盖 SHM 分区1 (方向 + 遥控协议 + UAV ID)
         SyncSysParamsToShm();
         // 以载入的机架电机配置覆盖 SHM 分区1 (AFC7SharedMemMap_Init 已写缺省 QuadX)
         SyncMotorCfgToShm();
         // 以载入的 RC 通道校准覆盖 SHM 分区1 (缺省恒等)
         AFC7UpdateRcCalibToShm(&m_rcCalib);
+        // 把主 IMU/磁力计标定参数写入分区9（M33 启动时读取；M33 版本号变化时重载）
+        WriteSensorCalibrationToShm();
         // 卫星星空图上报：地面测试配置使能时，经分区9 IPC 下发 M33 使能 NAV-SAT 逐星上行
         if (m_gpsSatReport) {
             SendGpsSatReport(true);
@@ -651,12 +656,6 @@ bool AFC7SystemManager::Init() {
     m_readyStatusText.type = mavsdk::TelemetryServer::StatusTextType::Info;
     m_readyStatusText.text = "AFC-7 A35 Bridge Ready";
 
-    // 预构建标定状态文本 (阶段 1.5：陀螺仪标定 UI 模拟)
-    m_calGyroStartText.type = mavsdk::TelemetryServer::StatusTextType::Info;
-    m_calGyroStartText.text = "[cal] calibration started: 2 gyro";
-    m_calGyroDoneText.type  = mavsdk::TelemetryServer::StatusTextType::Info;
-    m_calGyroDoneText.text  = "[cal] calibration done: 2 gyro";
-
     // 5. 初始化动作插件 + 订阅 Arm/Disarm (QGC 解锁按钮 → 动作指令)
     m_action = std::make_unique<mavsdk::ActionServer>(m_serverComp);
     m_action->set_armable(true, true);      // 允许 QGC 解锁
@@ -685,6 +684,45 @@ bool AFC7SystemManager::Init() {
         return false;
     }
 
+    // 5.6 可选：USART2（/dev/ttySTM0）作为 MAVLink 串口（与 UDP 14550 并存）。
+    //     仅当开关文件存在，且内核控制台已不在 ttySTM0 上时启用；
+    //     这样安全模式（仍带 console=ttySTM0）不会与调试控制台冲突。
+    bool usart2MavlinkFlag = false;
+    {
+        std::ifstream flag("/home/root/afc7_usart2_mavlink.enable");
+        usart2MavlinkFlag = flag.good();
+    }
+    bool ttyStm0IsKernelConsole = false;
+    {
+        // 以实际激活的控制台为准（设备树 stdout-path 也可能把 ttySTM0 变成控制台）。
+        std::ifstream active("/sys/class/tty/console/active");
+        std::string activeConsoles;
+        std::getline(active, activeConsoles);
+        ttyStm0IsKernelConsole =
+            (activeConsoles.find("ttySTM0") != std::string::npos);
+    }
+    if (!ttyStm0IsKernelConsole) {
+        // 兜底：sysfs 不可用时检查内核命令行。
+        std::ifstream cmdline("/proc/cmdline");
+        std::string cmdlineText;
+        std::getline(cmdline, cmdlineText);
+        ttyStm0IsKernelConsole =
+            (cmdlineText.find("console=ttySTM0") != std::string::npos);
+    }
+    if (usart2MavlinkFlag && !ttyStm0IsKernelConsole) {
+        const auto serialResult =
+            m_mavsdk->add_any_connection("serial:///dev/ttySTM0:460800");
+        if (serialResult != mavsdk::ConnectionResult::Success) {
+            fprintf(stderr, "[AFC7-MAVSDK] USART2 serial MAVLink connection failed\n");
+        } else {
+            printf("[AFC7-MAVSDK] USART2 serial MAVLink ready (460800 8N1)\n");
+        }
+    } else if (usart2MavlinkFlag && ttyStm0IsKernelConsole) {
+        fprintf(stderr, "[AFC7-MAVSDK] USART2 serial MAVLink skipped: ttySTM0 is kernel console\n");
+    } else {
+        printf("[AFC7-MAVSDK] USART2 serial MAVLink disabled\n");
+    }
+
     // 6. 启动后台遥测线程
     m_running = true;
     m_telemetryThread = std::thread(&AFC7SystemManager::TelemetryLoop, this);
@@ -701,6 +739,16 @@ bool AFC7SystemManager::Init() {
         //   m_testInjectThread.joinable()==true。
     }
 #endif
+
+    // 7.5 就绪标志：编排单元 AFC7Boot.service 轮询此文件，出现后才 remoteproc 启动 M33，
+    //     保证 M33 读到的是本进程已写入的 SHM 分区1/9（消除 A35/M33 启动时序竞态）。
+    {
+        std::ofstream ready("/tmp/afc7-a35-ready", std::ios::trunc);
+        if (ready.is_open()) {
+            ready << "ready\n";
+            ready.close();
+        }
+    }
 
     // [DEBUG ANCHOR]: Init() 完成，返回 true。断点观察：m_telemetryThread.joinable()==true、
     //   m_action/m_paramServer 非空、m_armDisarmHandle 已订阅，QGC(14550) ⇄ A35 ⇄ SHM 闭环就绪。
@@ -2197,8 +2245,10 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
 
         float param1 = 0.0f;
         float param2 = 0.0f;
+        float param3 = 0.0f;
         float param4 = 0.0f;
         float param5 = 0.0f;
+        float param6 = 0.0f;
         float param7 = 0.0f;
         if (j.contains("param1") && j["param1"].is_number()) {
             param1 = j["param1"].get<float>();
@@ -2206,32 +2256,45 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         if (j.contains("param2") && j["param2"].is_number()) {
             param2 = j["param2"].get<float>();
         }
+        if (j.contains("param3") && j["param3"].is_number()) {
+            param3 = j["param3"].get<float>();
+        }
         if (j.contains("param4") && j["param4"].is_number()) {
             param4 = j["param4"].get<float>();
         }
         if (j.contains("param5") && j["param5"].is_number()) {
             param5 = j["param5"].get<float>();
         }
+        if (j.contains("param6") && j["param6"].is_number()) {
+            param6 = j["param6"].get<float>();
+        }
         if (j.contains("param7") && j["param7"].is_number()) {
             param7 = j["param7"].get<float>();
         }
-        if (param1 > 0.5f && param1 < 1.5f) {   // param1 == 1 → 陀螺仪标定
-            StartGyroCalibrationSequence();
+
+        const bool anyCalibParam = ((param1 != 0.0f) || (param2 != 0.0f) ||
+                                    (param3 != 0.0f) || (param4 != 0.0f) ||
+                                    (param5 != 0.0f) || (param6 != 0.0f));
+
+        // QGC stopCalibration() 发全 0。A35 的校准状态机在本地，不需要 M33 命令。
+        if (!anyCalibParam && (param7 == 0.0f)) {
+            RequestSensorCalibrationCancel();
         }
-        if (param2 > 0.5f && param2 < 1.5f) {   // param2 == 1 → 磁罗盘标定 (旧式)
-            StartMagCalSequence();
+        if (param1 > 0.5f && param1 < 1.5f) {   // param1 == 1 → 陀螺仪标定
+            RequestSensorCalibration(1U);
+        }
+        if (param2 > 0.5f && param2 < 1.5f) {   // param2 == 1 → 磁罗盘标定
+            RequestSensorCalibration(3U);
         }
         // param4 == 1 → RC 遥控器标定 (Radio calibration)：QGC 标校页自行读 RC_CHANNELS 采集
         //   min/trim/max 并写 RCn_MIN/TRIM/MAX/REV/DZ 参数；A35 只需 ACK，不参与换算、也不触发其它标定。
-        if (param5 > 0.5f && param5 < 1.5f) {   // param5 == 1 → 加速度计标定 (6 位置)
-            StartAccelCalSequence();
+        if (param5 > 0.5f && param5 < 1.5f) {   // param5 == 1 → 加速度计标定
+            RequestSensorCalibration(2U);
         } else if (param5 > 1.5f && param5 < 2.5f) {   // param5 == 2 → 板级水平标定
             StartLevelCalSequence();
         }
-        // param7：ESC 标定 (PX4 约定)。param7==1 → 全通道 2000us(最大，进入标定)；
-        // param7==0 → 全通道 1000us(最小，保存)。仅 PWM 电调有效，DShot 为 no-op（M33 侧忽略）。
-        // 【修复】仅当非 RC 标校(param4!=1)时才处理 param7，避免 RC 标校下发时 param7=0 被误判为 ESC stop。
-        if (param4 < 0.5f) {
+        // param7：ESC 标定只在"没有其它传感器的标定参数"时处理，避免传感器命令的 param7=0 被误判为 ESC stop。
+        if (!anyCalibParam) {
             if (param7 > 0.5f) {
                 SendEscCalib(2000);
                 fprintf(stderr, "[A35] ESC CALIB start (all -> 2000us)\n");
@@ -2284,19 +2347,17 @@ void AFC7SystemManager::OnCommandLong(const mavsdk::MavlinkDirectServer::Mavlink
         fprintf(stderr, "[A35] MOTOR_TEST mask=0x%X permil=%u timeoutMs=%u\n", mask, permil, timeoutMs);
 
     } else if (command == MAV_CMD_DO_START_MAG_CAL) {
-        // 罗盘校准启动 → ACK + 启动进度上报 (MAG_CAL_PROGRESS 由遥测循环驱动 0→100%)
+        // 罗盘校准启动 → ACK + A35 本地运行真实 Compass 校准（QGC Daily 实际也走 param2=1）
         SendCommandAck(command, originSys, originComp);
-        StartMagCalSequence();
+        RequestSensorCalibration(3U);
 
     } else if (command == MAV_CMD_DO_ACCEPT_MAG_CAL) {
-        // 罗盘校准接受 → ACK + 回 MAG_CAL_REPORT (校准结果)
+        // 校准结果由 A35 直接生成并保存；仅 ACK（同事方案：进度走 STATUSTEXT）。
         SendCommandAck(command, originSys, originComp);
-        AcceptMagCal();
 
     } else if (command == MAV_CMD_DO_CANCEL_MAG_CAL) {
-        // 罗盘校准取消 → ACK + 停止进度上报
         SendCommandAck(command, originSys, originComp);
-        CancelMagCal();
+        RequestSensorCalibrationCancel();
     }
 }
 
@@ -2345,10 +2406,15 @@ void AFC7SystemManager::SendAutopilotVersion() {
 void AFC7SystemManager::SendSysStatus() {
     if (!m_mavlinkDirect) return;
 
-    // SYS_STATUS (msg 1)：三个健康标志位统一伪装为 0x27 (39) =
-    //   MAV_SYS_STATUS_SENSOR_3D_GYRO(0x01) | 3D_ACCEL(0x02) | 3D_MAG(0x04) | GPS(0x20)，
-    //   使 QGC 传感器健康面板判定陀螺/加速度计/磁力计/GPS 四类均在线健康，修复渲染异常。
-    constexpr uint32_t kHealthySensors = 0x27U;   // 39
+    // SYS_STATUS (msg 1)：三个健康标志位由 M33 上行 u32SensorPresentMask 真实驱动
+    //   （bit=1 该传感器在线且自检通过），替换早期固定伪装 0x27；传感器具体故障原因
+    //   由分区13 全局故障队列经 STATUSTEXT 上报（见 DrainGlobalFaultQueue）。
+    TM33StatusStru m33{};
+    const bool hasM33 = FetchM33Status(&m33);
+    const uint32_t present = hasM33 ? m33.u32SensorPresentMask : 0U;
+    const uint32_t enabled = hasM33 ? m33.u32SensorEnabledMask : 0U;
+    /* health = 初始化成功(enabled) 且 无后续故障(~fault) */
+    const uint32_t health  = hasM33 ? (m33.u32SensorEnabledMask & ~m33.u32SensorFaultMask) : 0U;
 
     mavsdk::MavlinkDirectServer::MavlinkMessage msg;
     msg.message_name        = "SYS_STATUS";
@@ -2357,11 +2423,11 @@ void AFC7SystemManager::SendSysStatus() {
     msg.target_system_id    = 0;
     msg.target_component_id = 0;
     msg.fields_json = nlohmann::json{
-        {"onboard_control_sensors_present", kHealthySensors},
-        {"onboard_control_sensors_enabled", kHealthySensors},
-        {"onboard_control_sensors_health",  kHealthySensors},
+        {"onboard_control_sensors_present", present},
+        {"onboard_control_sensors_enabled", enabled},
+        {"onboard_control_sensors_health",  health},
         {"load",                0},
-        {"voltage_battery",     0},
+        {"voltage_battery",     hasM33 ? m33.fBattVoltageV : 0.0f},
         {"current_battery",    -1},
         {"battery_remaining",  -1},
         {"drop_rate_comm",      0},
@@ -2371,204 +2437,6 @@ void AFC7SystemManager::SendSysStatus() {
         {"errors_count3",       0},
         {"errors_count4",       0}
     }.dump();
-    m_mavlinkDirect->send_message(msg);
-}
-
-void AFC7SystemManager::StartGyroCalibrationSequence() {
-    if (!m_telemetry) {
-        return;
-    }
-
-    // 立即下发 "started"，并把 "done" 交由遥测循环在 2 秒后补发 (不阻塞当前回调线程)
-    m_telemetry->publish_status_text(m_calGyroStartText);
-    m_calGyroDoneAtUs.store(GetMonotonicUs() + kCalGyroDurationUs, std::memory_order_relaxed);
-    m_calGyroRunning.store(true, std::memory_order_relaxed);
-}
-
-void AFC7SystemManager::ServiceDeferredCalibration() {
-    if (!m_calGyroRunning.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (GetMonotonicUs() >= m_calGyroDoneAtUs.load(std::memory_order_relaxed)) {
-        if (m_telemetry) {
-            m_telemetry->publish_status_text(m_calGyroDoneText);
-        }
-        m_calGyroRunning.store(false, std::memory_order_relaxed);
-    }
-}
-
-// =========================================================================
-// 阶段四：罗盘校准协议 (MAG_CAL) —— QGC Sensors→Compass 校准驱动
-// =========================================================================
-void AFC7SystemManager::StartMagCalSequence() {
-    if (m_telemetry) {
-        mavsdk::TelemetryServer::StatusText start;
-        start.type = mavsdk::TelemetryServer::StatusTextType::Info;
-        start.text = "[cal] calibration started: 2 mag";
-        m_telemetry->publish_status_text(start);
-    }
-    fprintf(stderr, "[A35 CAL] mag started\n");
-    m_magCalStartUs.store(GetMonotonicUs(), std::memory_order_relaxed);
-    m_magCalRunning.store(true, std::memory_order_relaxed);
-    SendMagCalProgress(0, static_cast<uint8_t>(MAG_CAL_RUNNING_STEP_ONE));
-}
-
-void AFC7SystemManager::AcceptMagCal() {
-    m_magCalRunning.store(false, std::memory_order_relaxed);
-    SendMagCalReport();
-}
-
-void AFC7SystemManager::CancelMagCal() {
-    m_magCalRunning.store(false, std::memory_order_relaxed);
-}
-
-void AFC7SystemManager::ServiceMagCalProgress() {
-    if (!m_magCalRunning.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    const uint64_t startUs = m_magCalStartUs.load(std::memory_order_relaxed);
-    const uint64_t elapsed = GetMonotonicUs() - startUs;
-
-    if (elapsed >= kMagCalDurationUs) {
-        // 进度走满 → 发 "done" 状态文本 (旧式 QGC 罗盘校准据此判完成) + MAG_CAL_PROGRESS SUCCESS
-        if (m_telemetry) {
-            mavsdk::TelemetryServer::StatusText done;
-            done.type = mavsdk::TelemetryServer::StatusTextType::Info;
-            done.text = "[cal] calibration done: 2 mag";
-            m_telemetry->publish_status_text(done);
-        }
-        fprintf(stderr, "[A35 CAL] mag done\n");
-        SendMagCalProgress(100, static_cast<uint8_t>(MAG_CAL_SUCCESS));
-        m_magCalRunning.store(false, std::memory_order_relaxed);
-        return;
-    }
-
-    const uint8_t pct = static_cast<uint8_t>((elapsed * 100ULL) / kMagCalDurationUs);
-    SendMagCalProgress(pct, static_cast<uint8_t>(MAG_CAL_RUNNING_STEP_ONE));
-}
-
-void AFC7SystemManager::SendMagCalProgress(uint8_t completionPct, uint8_t calStatus) {
-    if (!m_mavlinkDirect) {
-        return;
-    }
-
-    // completion_mask 全 0xFF = 球面各扇区已覆盖 (模拟校准完成，QGC 显示满覆盖)
-    const nlohmann::json maskJson = nlohmann::json::array(
-        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255});
-
-    mavsdk::MavlinkDirectServer::MavlinkMessage msg;
-    msg.message_name        = "MAG_CAL_PROGRESS";
-    msg.system_id           = 43;
-    msg.component_id        = 1;
-    msg.target_system_id    = 0;   // 广播
-    msg.target_component_id = 0;
-    msg.fields_json = nlohmann::json{
-        {"compass_id", static_cast<uint8_t>(0)},
-        {"cal_mask", static_cast<uint8_t>(1)},
-        {"cal_status", static_cast<uint8_t>(calStatus)},
-        {"attempt", static_cast<uint8_t>(0)},
-        {"completion_pct", static_cast<uint8_t>(completionPct)},
-        {"completion_mask", maskJson},
-        {"direction_x", 1.0f},
-        {"direction_y", 0.0f},
-        {"direction_z", 0.0f}
-    }.dump();
-
-    m_mavlinkDirect->send_message(msg);
-}
-
-void AFC7SystemManager::SendMagCalReport() {
-    if (!m_mavlinkDirect) {
-        return;
-    }
-
-    mavsdk::MavlinkDirectServer::MavlinkMessage msg;
-    msg.message_name        = "MAG_CAL_REPORT";
-    msg.system_id           = 43;
-    msg.component_id        = 1;
-    msg.target_system_id    = 0;   // 广播
-    msg.target_component_id = 0;
-    msg.fields_json = nlohmann::json{
-        {"compass_id", static_cast<uint8_t>(0)},
-        {"cal_mask", static_cast<uint8_t>(1)},
-        {"cal_status", static_cast<uint8_t>(MAG_CAL_SUCCESS)},
-        {"autosaved", static_cast<uint8_t>(1)},
-        {"fitness", 0.0f},
-        {"ofs_x", 0.0f},
-        {"ofs_y", 0.0f},
-        {"ofs_z", 0.0f},
-        {"diag_x", 1.0f},
-        {"diag_y", 1.0f},
-        {"diag_z", 1.0f},
-        {"offdiag_x", 0.0f},
-        {"offdiag_y", 0.0f},
-        {"offdiag_z", 0.0f},
-        {"orientation_confidence", 1.0f},
-        {"old_orientation", static_cast<uint8_t>(0)},
-        {"new_orientation", static_cast<uint8_t>(0)},
-        {"scale_factor", 1.0f}
-    }.dump();
-
-    m_mavlinkDirect->send_message(msg);
-}
-
-// =========================================================================
-// 阶段四：加速度计校准 (6 位置序列，MAV_CMD_ACCELCAL_VEHICLE_POS 驱动 QGC UI)
-// =========================================================================
-void AFC7SystemManager::StartAccelCalSequence() {
-    if (m_telemetry) {
-        mavsdk::TelemetryServer::StatusText start;
-        start.type = mavsdk::TelemetryServer::StatusTextType::Info;
-        start.text = "[cal] calibration started: 2 accel";
-        m_telemetry->publish_status_text(start);
-    }
-    fprintf(stderr, "[A35 CAL] accel started\n");
-    m_accelCalNextUs.store(GetMonotonicUs() + kCalGyroDurationUs, std::memory_order_relaxed);
-    m_accelCalRunning.store(true, std::memory_order_relaxed);
-}
-
-void AFC7SystemManager::ServiceAccelCalProgress() {
-    if (!m_accelCalRunning.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (GetMonotonicUs() >= m_accelCalNextUs.load(std::memory_order_relaxed)) {
-        if (m_telemetry) {
-            mavsdk::TelemetryServer::StatusText done;
-            done.type = mavsdk::TelemetryServer::StatusTextType::Info;
-            done.text = "[cal] calibration done: 2 accel";
-            m_telemetry->publish_status_text(done);
-        }
-        fprintf(stderr, "[A35 CAL] accel done\n");
-        m_accelCalRunning.store(false, std::memory_order_relaxed);
-    }
-}
-
-void AFC7SystemManager::SendAccelCalVehiclePos(uint32_t position) {
-    if (!m_mavlinkDirect) {
-        return;
-    }
-
-    // MAV_CMD_ACCELCAL_VEHICLE_POS (42429) 经 COMMAND_LONG 下行，param1 = 位置 (1~6 或 SUCCESS=16777215)。
-    fprintf(stderr, "[A35 SEND] ACCELCAL_VEHICLE_POS pos=%u\n", position);
-    mavsdk::MavlinkDirectServer::MavlinkMessage msg;
-    msg.message_name        = "COMMAND_LONG";
-    msg.system_id           = 43;
-    msg.component_id        = 1;
-    msg.target_system_id    = 0;   // 广播 (QGC)
-    msg.target_component_id = 0;
-    msg.fields_json = nlohmann::json{
-        {"command", static_cast<uint16_t>(MAV_CMD_ACCELCAL_VEHICLE_POS)},
-        {"confirmation", static_cast<uint8_t>(0)},
-        {"param1", static_cast<float>(position)},
-        {"param2", 0.0f},
-        {"param3", 0.0f},
-        {"param4", 0.0f},
-        {"param5", 0.0f},
-        {"param6", 0.0f},
-        {"param7", 0.0f}
-    }.dump();
-
     m_mavlinkDirect->send_message(msg);
 }
 
@@ -2803,6 +2671,156 @@ bool AFC7SystemManager::DispatchAction(const TIpcActionReq& req) {
 }
 
 // =========================================================================
+// 标定参数写 SHM 分区9 (A35 → M33)
+//   calibParams 与 actionReq 共享同一 TEnvelopeHeader（分区9 单帧镜像），
+//   故必须像 DispatchAction 一样整帧写入；此处把 actionReq 置 0，避免误触动作。
+//   M33 侧 ReloadAccelCalibFromShm 按 u32CalibVersion 变化原子载入。
+// =========================================================================
+void AFC7SystemManager::WriteSensorCalibrationToShm() {
+    if (!m_shmReady.load() || !g_pShmBase) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_ipcMutex);
+    s_ipcPayloadMirror.calibParams = m_sensorCalib;
+    s_ipcPayloadMirror.actionReq.u16CmdCode = 0U;
+    s_ipcPayloadMirror.actionReq.u16CmdSeq = 0U;
+    SHMWriteData((volatile void*)&g_pShmBase->ipcReqPart.calibParams,
+                 &s_ipcPayloadMirror, sizeof(s_ipcPayloadMirror),
+                 GetMonotonicUs());
+}
+
+// =========================================================================
+// 健康状态上报：全局故障队列（分区13）消费者 + 故障码映射表（A35 统一查表）
+// =========================================================================
+namespace {
+
+struct FaultTextEntry {
+    uint8_t  seg;    /* AFC_FAULT_SEG_* */
+    uint16_t type;   /* AFC_FAULT_TYPE_* */
+    const char* text;
+};
+
+// 故障码 → 中文文案映射表（段+类型匹配；通道号 [23:16] 单独拼接）。逐条线性查找。
+const FaultTextEntry kFaultTextMap[] = {
+    // 主/备惯导
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_SELFTEST_FAIL,   "主惯导 ICM42688 自检失败" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_COMM_TIMEOUT,    "主惯导 ICM42688 通信超时" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_DATA_STALL,      "主惯导 ICM42688 数据停滞" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_FILTER_NAN,      "主惯导 ICM42688 滤波发散" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_BIAS_NO_CONV,    "主惯导陀螺零偏过大/不收敛" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_CH_OVERRANGE,    "主惯导加计单通道越界" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_NORM_OVERRANGE,  "主惯导加计合成值偏离重力" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_ARB_DIVERGE,     "主惯导双路仲裁分歧" },
+    { AFC_FAULT_SEG_IMU1, AFC_FAULT_TYPE_NO_DATA,         "主惯导 ICM42688 无数据/停滞" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_SELFTEST_FAIL,   "备惯导 ICM20602 自检失败" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_COMM_TIMEOUT,    "备惯导 ICM20602 通信超时" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_DATA_STALL,      "备惯导 ICM20602 数据停滞" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_FILTER_NAN,      "备惯导 ICM20602 滤波发散" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_BIAS_NO_CONV,    "备惯导陀螺零偏过大/不收敛" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_CH_OVERRANGE,    "备惯导加计单通道越界" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_NORM_OVERRANGE,  "备惯导加计合成值偏离重力" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_ARB_DIVERGE,     "备惯导双路仲裁分歧" },
+    { AFC_FAULT_SEG_IMU2, AFC_FAULT_TYPE_NO_DATA,         "备惯导 ICM20602 无数据/停滞" },
+    // 磁力计 / 气压计
+    { AFC_FAULT_SEG_MAG,  AFC_FAULT_TYPE_SELFTEST_FAIL,   "磁力计 IST8310 自检失败" },
+    { AFC_FAULT_SEG_MAG,  AFC_FAULT_TYPE_COMM_TIMEOUT,    "磁力计 IST8310 读失败" },
+    { AFC_FAULT_SEG_MAG,  AFC_FAULT_TYPE_NORM_OVERRANGE,  "磁力计总场/水平分量越界（未标定或硬磁干扰）" },
+    { AFC_FAULT_SEG_MAG,  AFC_FAULT_TYPE_NO_DATA,         "磁力计 IST8310 无数据" },
+    { AFC_FAULT_SEG_BARO, AFC_FAULT_TYPE_SELFTEST_FAIL,   "气压计 DPS310 自检失败" },
+    { AFC_FAULT_SEG_BARO, AFC_FAULT_TYPE_COMM_TIMEOUT,    "气压计 DPS310 读失败" },
+    { AFC_FAULT_SEG_BARO, AFC_FAULT_TYPE_CH_OVERRANGE,    "气压计压力/温度越界" },
+    { AFC_FAULT_SEG_BARO, AFC_FAULT_TYPE_NO_DATA,         "气压计 DPS310 无数据" },
+    // GPS / 遥控 / 光流
+    { AFC_FAULT_SEG_GPS,  AFC_FAULT_TYPE_NO_DATA,         "GPS 无帧/未检测到模块" },
+    { AFC_FAULT_SEG_GPS,  AFC_FAULT_TYPE_CH_OVERRANGE,    "GPS 无法定位/卫星数少/精度偏低" },
+    { AFC_FAULT_SEG_RC,   AFC_FAULT_TYPE_NO_DATA,         "遥控接收机无帧/失联" },
+    { AFC_FAULT_SEG_RC,   AFC_FAULT_TYPE_CH_OVERRANGE,    "遥控接收机通道越界" },
+    { AFC_FAULT_SEG_OPTFLOW, AFC_FAULT_TYPE_NO_DATA,      "光流/测距 MTF02 无帧" },
+    { AFC_FAULT_SEG_OPTFLOW, AFC_FAULT_TYPE_CFG_DATA_ERROR, "光流/测距 MTF02 校验错误" },
+    // 电机/舵机（通道号在 [23:16]）
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_MOTOR_INIT_FAIL, "电机初始化失败" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_MOTOR_UNCALIB,   "电机未标校" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_MOTOR_LOST,      "电机通信失联" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_MOTOR_STALL,     "电机堵转" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_MOTOR_OVERTEMP,  "电机过温" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "电机参数非法" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_CFG_TIM_CONFLICT,  "电机定时器组冲突" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_CFG_NULL_HANDLE,   "电机硬件句柄为空" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_CFG_RATE_INVALID,  "电机频率/速率非法" },
+    { AFC_FAULT_SEG_MOTOR, AFC_FAULT_TYPE_CFG_TIMEOUT,       "电机初始化超时" },
+    { AFC_FAULT_SEG_SERVO, AFC_FAULT_TYPE_MOTOR_INIT_FAIL, "舵机初始化失败" },
+    { AFC_FAULT_SEG_SERVO, AFC_FAULT_TYPE_CFG_PARAM_INVALID, "舵机参数非法" },
+    // 系统/CPU
+    { AFC_FAULT_SEG_CPU, AFC_FAULT_TYPE_ISR_WCET_HIGH,    "M33 中断 WCET 超预算" },
+    { AFC_FAULT_SEG_CPU, AFC_FAULT_TYPE_CPU_OVERLOAD,     "M33 CPU 负载过高" },
+    { AFC_FAULT_SEG_SYS, AFC_FAULT_TYPE_TASK_OVERTIME,    "M33 任务超时" },
+    { AFC_FAULT_SEG_SYS, AFC_FAULT_TYPE_SD_WRITE_ERR,     "SD 卡写入错误" },
+    { AFC_FAULT_SEG_SYS, AFC_FAULT_TYPE_HW_SPI_LOCK,      "SPI 锁死" },
+    { AFC_FAULT_SEG_SYS, AFC_FAULT_TYPE_HW_DMA_OVERFLOW,  "DMA 溢出" },
+    // A35 融合分析
+    { AFC_FAULT_SEG_A35_CONSIST, AFC_FAULT_TYPE_A35_YAW_DRIFT,   "航向源漂移（磁 vs 陀螺）" },
+    { AFC_FAULT_SEG_A35_CONSIST, AFC_FAULT_TYPE_A35_XYVEL_DIV,   "水平速度源不一致" },
+    { AFC_FAULT_SEG_A35_CONSIST, AFC_FAULT_TYPE_A35_ALT_DIV,     "高度源不一致" },
+    { AFC_FAULT_SEG_A35_RESID,   AFC_FAULT_TYPE_A35_INNOV_OVER,  "融合新息超限" },
+    { AFC_FAULT_SEG_A35_DRIFT,   AFC_FAULT_TYPE_A35_MAG_DRIFT,   "磁偏置缓慢漂移" },
+    { AFC_FAULT_SEG_A35_DRIFT,   AFC_FAULT_TYPE_A35_INTERMIT,    "间歇性接触不良" },
+};
+
+}  // namespace
+
+void AFC7SystemManager::DrainGlobalFaultQueue() {
+    if (!m_shmReady.load() || !g_pShmBase || !m_telemetry) {
+        return;
+    }
+
+    volatile TSHMGlobalFaultPartition& part = g_pShmBase->globalFaultPart;
+    uint8_t rd = part.u8FaultQueueRdIdx;
+    const uint8_t wr = part.u8FaultQueueWrIdx;
+
+    while (rd != wr) {
+        AFCShmGlobalFaultReport_t rep;
+        SharedMemCopy32(&rep,
+                        (const volatile void*)&part.shmGlobalFaultQueue[rd],
+                        sizeof(rep));
+
+        // 查表映射：段+类型匹配，通道号 [23:16] 非 0 时拼接
+        const uint8_t  seg  = AFC_FAULT_SEG(rep.u32FaultCode);
+        const uint8_t  ch   = AFC_FAULT_CH(rep.u32FaultCode);
+        const uint16_t type = AFC_FAULT_TYPE(rep.u32FaultCode);
+        char text[96];
+        bool found = false;
+        for (const auto& e : kFaultTextMap) {
+            if (e.seg == seg && e.type == type) {
+                if (ch != 0U) {
+                    snprintf(text, sizeof(text), "[F%u] 通道%u %s",
+                             static_cast<unsigned>(seg), static_cast<unsigned>(ch), e.text);
+                } else {
+                    snprintf(text, sizeof(text), "[F%u] %s",
+                             static_cast<unsigned>(seg), e.text);
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            snprintf(text, sizeof(text), "[F] 未知故障 0x%08X", rep.u32FaultCode);
+        }
+
+        mavsdk::TelemetryServer::StatusText st;
+        st.type = mavsdk::TelemetryServer::StatusTextType::Error;
+        st.text = text;
+        m_telemetry->publish_status_text(st);
+        fprintf(stderr, "[A35 FAULT] %s\n", text);
+
+        rd = static_cast<uint8_t>((rd + 1U) % SHM_GLOBAL_FAULT_QUEUE_CNT);
+    }
+
+    if (rd != part.u8FaultQueueRdIdx) {
+        part.u8FaultQueueRdIdx = rd;
+    }
+}
+
+// =========================================================================
 // 下行：遥测 (M33 → QGC)
 // =========================================================================
 
@@ -2859,6 +2877,12 @@ void AFC7SystemManager::PublishTelemetryOnce() {
 
     const uint64_t nowUs = GetMonotonicUs();
 
+    // 状态类 STATUSTEXT 周期重发标志（配置来源/RC-SE/RC未开机/未标校）：QGC 任意时刻连接都能看到
+    const bool resendStatus = (nowUs >= m_nextStatusResendUs.load(std::memory_order_relaxed));
+    if (resendStatus) {
+        m_nextStatusResendUs.store(nowUs + kStatusResendPeriodUs, std::memory_order_relaxed);
+    }
+
     // === 修复 3：停用内置 publish_sys_status 后，改由 MavlinkDirectServer 以 5Hz(200ms)
     //    手动广播 SYS_STATUS(msg 1)，精确伪装 onboard_control_sensors_* 三健康标志位 = 0x27(39)。
     if (nowUs >= m_nextSysStatusBroadcastUs.load(std::memory_order_relaxed)) {
@@ -2866,13 +2890,12 @@ void AFC7SystemManager::PublishTelemetryOnce() {
         m_nextSysStatusBroadcastUs.store(nowUs + kSysStatusBroadcastPeriodUs, std::memory_order_relaxed);
     }
 
-    // 阶段 1.5：标定 "done" 状态文本补发 (由遥测循环驱动，不阻塞 MAVSDK 回调线程)
-    ServiceDeferredCalibration();
-    // 阶段四：罗盘校准进度上行 (MAG_CAL_PROGRESS，由遥测循环驱动 0→100%)
-    ServiceMagCalProgress();
-    // 阶段四：加速度计/水平校准进度 (MAV_CMD_ACCELCAL_VEHICLE_POS 驱动 / level done 补发)
-    ServiceAccelCalProgress();
+    // A35-only 传感器校准：读取 SHM 分区3/4，使用本地状态机，校准完成写分区9参数并保存 JSON。
+    ServiceSensorCalibration();
+    // 水平校准仍是原有模拟流程。
     ServiceLevelCal();
+    // 健康状态上报：消费分区13 全局故障队列 → 查表映射 STATUSTEXT。
+    DrainGlobalFaultQueue();
 
     // 阶段 1.5：版本伪装 —— 周期广播 AUTOPILOT_VERSION(1.14.4)，压倒内置应答器的 0.0.0，
     //   消除 QGC「固件版本过低 / 版本不可知」弹窗 (不依赖拦截时序，规避与内置应答的竞争)。
@@ -2915,16 +2938,27 @@ void AFC7SystemManager::PublishTelemetryOnce() {
     TM33StatusStru m33{};
     TMagData       mag{};
     TBaroData      baro{};
+    TRcData        rc{};
+    bool           haveRc    = false;
+    bool           rcPowered = false;   // RC 发射机实际在线（以 SBUS failsafe 标志为准，非帧计数/通道值启发式）
 
     // =====================================================================
     // 真实运行模式：只负责从底层取数据，不再关心数据是真实的还是注入的
     // =====================================================================
     hasValidM33 = FetchM33Status(&m33);
 
-    // 配置来源上报：M33 的 u8ConfigSource 变化时发一次 STATUSTEXT，QGC 显示「默认 vs A35」配置
+    /* RC 发射机是否实际在线：SBUS 接收机在发射机关机时仍持续输出有效串口帧（g_rcFrameCnt
+     * 照常递增），故「帧新鲜度」无法区分发射机开关。真正的判据是 SBUS 帧尾 flags 字节的
+     * bit2(信号丢失)/bit3(失控保护)：M33 已解析为 rc.u8FailsafeStatus（0=发射机在线，1=失控/关机）。
+     * 注意：不能用 u32SensorFaultMask 的 RC 位——它只检测「无帧」，而接收机始终有帧。 */
+    haveRc = FetchRcData(rc);
+    rcPowered = haveRc && (rc.u8FailsafeStatus == 0U);
+
+    // 配置来源上报：M33 的 u8ConfigSource 变化时发一次 STATUSTEXT，QGC 显示「默认 vs A35」配置。
+    // 为避免 QGC 后连接错过仅发送一次的状态，另按 10s 周期重发（状态类消息）。
     if (hasValidM33) {
         const uint8_t cfgSrc = m33.u8ConfigSource;
-        if (cfgSrc != m_m33ConfigSource.load(std::memory_order_relaxed)) {
+        if (cfgSrc != m_m33ConfigSource.load(std::memory_order_relaxed) || resendStatus) {
             m_m33ConfigSource.store(cfgSrc, std::memory_order_relaxed);
             mavsdk::TelemetryServer::StatusText cfgText;
             cfgText.type = mavsdk::TelemetryServer::StatusTextType::Info;
@@ -2952,15 +2986,26 @@ void AFC7SystemManager::PublishTelemetryOnce() {
             m_serverComp->set_custom_mode(cm);
         }
 
-        /* CH6 SE 开机未回低档告警（RC 已连但模式开关未初始化，M33 锁 STABILIZE 直到拨过低档一次） */
+        /* CH6 SE 开机未回低档告警：仅在 RC 实际开机时才有意义。RC 未开机 → SBUS 无帧、SE 通道读 0，
+         * 此时由下方「遥控器未开机/无信号」提示覆盖，不再重复报 SE。 */
         static bool s_lastRcSeNotInit = false;
-        const bool seNotInit = (m33.sysHealthStatus.bits.bRcSeNotInit != 0U);
-        if (seNotInit != s_lastRcSeNotInit) {
+        const bool seNotInit = rcPowered && (m33.sysHealthStatus.bits.bRcSeNotInit != 0U);
+        /* 「已就绪」仅边沿播报一次；「未回低档已锁自稳」是持续告警，才按 30s 周期重发（QGC 后连接可见）。 */
+        if (rcPowered && (seNotInit != s_lastRcSeNotInit || (resendStatus && seNotInit))) {
             s_lastRcSeNotInit = seNotInit;
             mavsdk::TelemetryServer::StatusText txt;
             txt.type = mavsdk::TelemetryServer::StatusTextType::Warning;
             txt.text = seNotInit ? "RC 模式开关(CH6 SE)开机未回低档，已锁自稳" : "RC 模式开关已就绪";
             m_telemetry->publish_status_text(txt);
+        }
+
+        /* 传感器未标校提示：u32CalibVersion<=1 表示从未标校，周期重发（QGC 后连接也能看到）。
+         * 消息控制在 MAVLink STATUSTEXT char[50] 以内，避免中文被截断。 */
+        if (resendStatus && m_sensorCalib.u32CalibVersion <= 1U) {
+            mavsdk::TelemetryServer::StatusText calText;
+            calText.type = mavsdk::TelemetryServer::StatusTextType::Warning;
+            calText.text = "传感器未标校，请执行标定";
+            m_telemetry->publish_status_text(calText);
         }
 
         /* 武装状态回显：M33 的 bArmedEnable → ActionServer armed 状态。
@@ -3080,10 +3125,9 @@ void AFC7SystemManager::PublishTelemetryOnce() {
     }
 #endif
 
-    // === 阶段四：遥控 RC_CHANNELS 上行 (QGC 遥控器页面校准数据源) ===
+    // === 阶段四：遥控 RC_CHANNELS 上行 (QGC 遥控器页面校准数据源) + RC 未开机检测 ===
     {
-        TRcData rc;
-        if (FetchRcData(rc)) {
+        if (haveRc) {
             PublishRcChannels(rc);
             if (m_manualControlReport) {
                 PublishManualControl(rc);   /* 标校后归一化值（QGC MAVLink Inspector 侦听 MANUAL_CONTROL 调试） */
@@ -3099,6 +3143,16 @@ void AFC7SystemManager::PublishTelemetryOnce() {
                 SendMotorTestCurrent();
             }
         }
+
+        /* RC 未开机检测（A35 系统层面）：rcPowered 已在上方 FetchRcData 后统一计算。 */
+        static bool s_lastRcPowered = true;
+        if (!rcPowered && (rcPowered != s_lastRcPowered || resendStatus)) {
+            mavsdk::TelemetryServer::StatusText rcText;
+            rcText.type = mavsdk::TelemetryServer::StatusTextType::Warning;
+            rcText.text = "遥控器未开机/无信号";
+            m_telemetry->publish_status_text(rcText);
+        }
+        s_lastRcPowered = rcPowered;
     }
 
     // === 阶段二：自定义 VFR_HUD 上行 (msg 74) ===

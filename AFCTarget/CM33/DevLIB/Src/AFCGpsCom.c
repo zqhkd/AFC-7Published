@@ -42,6 +42,7 @@ uint8_t  g_sGpsComRxBuf[GpsCom_MAX_Rx_SIZE]; // DMA接收缓冲区
 bool     g_bUsedOfGps      = false;   // GPS 驱动可用标志 (initGps 后置 true；访问点据此门控)
 bool     g_bGpsUpdateFlg   = false;          // 数据更新标志
 bool     g_bGpsPpsSignal    = false;          // PPS秒脉冲
+volatile uint16_t g_gpsFrameCnt = 0;         // 本 boot 有效帧累计（逐帧更新，硬故障"无帧"检测用）
 
 GpsInf   g_sGpsInf;                          // 内部GPS导航信息
 #ifdef AFC7_OBS_SCEN_GPS_UART
@@ -368,6 +369,8 @@ static void GpsParseReceived(uint32_t len)
     if (len == 0U) {
         return;
     }
+
+    g_gpsFrameCnt++;   /* 逐帧更新：硬故障"无帧"检测的帧新鲜度信号 */
 
     /* DMA 写 → CPU 读：读前 Invalidate，强制从 DDR 取 HPDMA3 写入的最新字节（DCache 一致性） */
     AFC_DcacheInvalidateRange((uint32_t)g_sGpsComRxBuf, (uint32_t)g_sGpsComRxBuf + GpsCom_MAX_Rx_SIZE);

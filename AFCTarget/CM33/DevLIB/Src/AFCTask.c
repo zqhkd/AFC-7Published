@@ -35,6 +35,8 @@
 #include "MTF02.h"
 #include "MemsImuPro.h"   /* MemsLowPassFilterInit / MemsDataArbitrate */
 #include "MemsImuCalib.h" /* MemsImuCalibInit / MemsImuCalibStateMachineStep / MemsImuCalibSetCalib / GetPhase / GetFaultMask */
+#include "MemsMagCalib.h" /* MemsMagCalibInit / MemsMagCalibSetCalib —— 磁标定补偿 */
+#include "AFC7FaultCheck.h" /* AFC7_FaultCheckAccel 等 —— 硬故障检测（底层阈值 + 边沿上报） */
 #include "AFCTestPerfObs.h" /* DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效) */
 #include "AFCTestCorrObs.h" /* obs_corr 正确性观察值 (仅 AFC7_DIAG_CORRECTNESS_OBS 开启时生效) */
 #include "SimuAlgorithm.h"
@@ -157,6 +159,20 @@ void pushFastStateToA35SharedRam(uint64_t time_us) {
     if (g_bRcCalibFromShm)  cfgSrc |= AFC7_CFGSRC_RC;
     if (g_bSysParamsFromShm) cfgSrc |= AFC7_CFGSRC_ROT;
     navData.u8ConfigSource = cfgSrc;
+
+    /* present/enabled（在位 & 使能）：I2C/SPI 靠自检通过（g_bUsedOfXXX）；UART 器件靠「收到过帧」判定。
+     * 未连接的光流/GPS/RC 不应显示成「present 但 Error」，而应显示「未连接/待确定」。 */
+    uint32_t presentMask = 0U;
+    if (g_bUsedOfICM42688 || g_bUsedOfICM20602) presentMask |= (AFC7_SENSOR_BIT_3D_GYRO | AFC7_SENSOR_BIT_3D_ACCEL);
+    if (g_bUsedOfIST8310) presentMask |= AFC7_SENSOR_BIT_3D_MAG;
+    if (g_bUsedOfDPS310)  presentMask |= AFC7_SENSOR_BIT_ABS_PRESSURE;
+    if (g_bUsedOfGps   && g_gpsFrameCnt   > 0U) presentMask |= AFC7_SENSOR_BIT_GPS;
+    if (g_bUsedOfRc    && g_rcFrameCnt    > 0U) presentMask |= AFC7_SENSOR_BIT_RC;
+    if (g_bUsedOfMTF02 && g_mtf02FrameCnt > 0U) presentMask |= AFC7_SENSOR_BIT_OPTICAL_FLOW;
+
+    navData.u32SensorPresentMask = presentMask;
+    navData.u32SensorEnabledMask = presentMask;   /* enabled = present：当前所有在位器件均使能 */
+    navData.u32SensorFaultMask   = AFC7_FaultCheckGetMask();   /* 稳态传感器故障位图（无帧/越界等后续故障） */
 
     UpdateM33StatusToShm(&navData);
 }
@@ -347,6 +363,8 @@ static uint64_t s_lastSensCapUs = 0;
 static void ProcessIpcActionReq(void);
 /* 前向声明：A35 晚起时周期补读系统参数（定义于本文件后部，SensCap 任务内调用） */
 static void SysParamsReloadFromShmIfNeeded(void);
+/* 前向声明：标定参数版本号重载（定义于本文件后部，SensCap 任务内 10Hz 调用） */
+static void ReloadSensorCalibFromShm(void);
 
 void Task_AFCSensorCaptureEngine(void *argument)
 {
@@ -413,9 +431,15 @@ void Task_AFCSensorCaptureEngine(void *argument)
         /* IPC 动作指令消费 (分区9 actionReq)：A35 下行 GPS 卫星上报使能等慢速指令，10Hz 轮询 */
         if ((u32CurrentTick % 100U) == 0U) {
             ProcessIpcActionReq();
+            ReloadSensorCalibFromShm();         /* 标定参数版本号变化即重载（A35 标定后无需重启 M33 即生效） */
             motorReloadFromShmIfNeeded();       /* 冷上电 A35 晚于 M33 写分区1 电机配置：首次读到后补初始化 */
             SysParamsReloadFromShmIfNeeded();   /* 冷上电 A35 晚于 M33 写分区1 旋转/RC：首次读到后停止 */
             AFCNavAdapterPushGps();   /* GPS 速度/位置量测 → 路由（10Hz；SPSC 已修，不再停摆） */
+        }
+
+        /* 硬故障数据新鲜度检查：~1Hz（无数据/失联检测，2s 无更新判失联） */
+        if ((u32CurrentTick % 1000U) == 0U) {
+            AFC7_FaultCheckFreshness(&g_DownsampledImu);
         }
 
         /* 磁力计 IST8310：50Hz 周期读取 (1ms 基拍 % 20 = 20ms)。
@@ -592,12 +616,13 @@ bool bAfc7AuthValid(void)
 }
 
 /* ==========================================================================
-从 SHM 分区9 读取标定参数，版本变化时原子载入 MemsImuCalib 补偿上下文
-(控制步安全边界原子应用，杜绝 2kHz 中断直读 SHM 引发的撕裂)
+从 SHM 分区9 读取标定参数，版本变化时原子载入 MemsImuCalib / MemsMagCalib 补偿上下文。
+(加计/陀螺静态参数关中断原子应用，杜绝 2kHz 中断直读 SHM 引发的撕裂；
+ 磁标定参数由 50Hz 同任务串行消费，无需关中断)
 ========================================================================== */
 static uint32_t s_u32LastCalibVersion = 0U;
 
-static void ReloadAccelCalibFromShm(void)
+static void ReloadSensorCalibFromShm(void)
 {
     TEnvelopeHeader      hdr;
     TSHMSensorCalibParam calib;
@@ -611,12 +636,15 @@ static void ReloadAccelCalibFromShm(void)
     if (calib.u32CalibVersion != s_u32LastCalibVersion) {
         s_u32LastCalibVersion = calib.u32CalibVersion;
 
-        /* 关中断保护标定参数写入原子性，防止 2kHz 中断读到半写状态 */
+        /* 加计零偏/矩阵 + 陀螺静态零偏：关中断保护，防止 2kHz 中断读到半写状态 */
         uint32_t primask = __get_PRIMASK();
         __disable_irq();
         MemsImuCalibSetCalib(MEMS_IMU_42688, &calib.sICM42688);
         MemsImuCalibSetCalib(MEMS_IMU_20602, &calib.sICM20602);
         __set_PRIMASK(primask);
+
+        /* 磁标定参数：由 50Hz 导航适配同任务串行消费，直接注入 */
+        MemsMagCalibSetCalib(&calib.sIST8310);
     }
 }
 
@@ -769,9 +797,11 @@ void MainLoopTask(void *argument)
 
     /* 标校补偿与陀螺动态零偏模块初始化 (回到 STANDBY，加计矩阵缺省单位阵) */
     MemsImuCalibInit();
+    /* 磁标定补偿模块初始化 (缺省零偏 0 + 单位阵，等价未补偿) */
+    MemsMagCalibInit();
 
     /* 立即从 SHM 分区9 载入静态标定参数 (A35 标定引擎若已下发则覆盖缺省单位阵) */
-    ReloadAccelCalibFromShm();
+    ReloadSensorCalibFromShm();
 
     /* 立即从 SHM 分区1 载入系统参数 (板→体旋转 + 遥控协议 + UAV ID) */
     ReloadSysParamsFromShm();
@@ -990,6 +1020,9 @@ void AngularVelocityCtrlLoop(void)
 
     /* 双余度容错仲裁 */
     arbResult = MemsDataArbitrate(pImu1, pImu2, &s_arbitratedImu);
+    /* 硬故障检测：加计单通道/合成值越界（边沿触发上报分区13，不影响业务流） */
+    AFC7_FaultCheckAccel(pImu1, AFC_FAULT_SEG_IMU1);
+    AFC7_FaultCheckAccel(pImu2, AFC_FAULT_SEG_IMU2);
     s_health.u8ArbResult = (uint8_t)arbResult;
     s_health.u8CalibPhase   = (uint8_t)MemsImuCalibGetPhase();
     s_health.u8ImuFaultMask = MemsImuCalibGetFaultMask();

@@ -32,7 +32,7 @@ extern bool g_bUsedOfRc;        /* RC 驱动可用标志 (initRc 后置 true) */
 /* 诊断观察变量声明已统一归集到 AFCTestCorrObs.h（AFC7_OBS_SCEN_RC_UART 门控）；
  * 此处仅保留生产数据。 */
 extern volatile uint16_t g_rcChUs[16];    /* 最近一帧 16 通道【原始】us 值（标校后值经 RcGetCalibratedUs 输出，供控制层消费） */
-extern volatile bool     g_bRcFailsafe;   /* 最近一帧失控/信号丢失标志 (SBUS flags bit2/bit3) */
+extern volatile bool     g_bRcFailsafe;   /* 统一失控/失联标志：帧内 flags(SBUS/FPORT) 或 帧超时(CRSF/断线) */
 extern volatile uint16_t g_rcFrameCnt;    /* 本 boot 有效帧累计（控制权仲裁的帧新鲜度看门狗用） */
 
 /* =========================================================================

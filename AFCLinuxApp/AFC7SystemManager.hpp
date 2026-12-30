@@ -224,22 +224,19 @@ private:
     void SendCommandAck(uint32_t command, uint8_t targetSys, uint8_t targetComp);
     void SendAutopilotVersion();                    // 伪装 PX4 Pro 1.14.4 版本
     void SendSysStatus();                           // 手动组包 SYS_STATUS (健康标志位 = 0x27/39)
-    void StartGyroCalibrationSequence();            // 下发 "started" 并调度 2s 后补发 "done"
-    void ServiceDeferredCalibration();              // 由遥测循环驱动，补发 "done"
-
-    // 阶段四：罗盘校准协议 (MAG_CAL)。QGC Sensors→Compass 校准触发 DO_START_MAG_CAL，
-    //         遥测循环驱动 MAG_CAL_PROGRESS 进度，DO_ACCEPT 时回 MAG_CAL_REPORT。
-    void StartMagCalSequence();
-    void AcceptMagCal();
-    void CancelMagCal();
-    void ServiceMagCalProgress();
-    void SendMagCalProgress(uint8_t completionPct, uint8_t calStatus);
-    void SendMagCalReport();
-
-    // 阶段四：加速度计校准 (6 位置序列，MAV_CMD_ACCELCAL_VEHICLE_POS 驱动 QGC UI)
-    void StartAccelCalSequence();
-    void ServiceAccelCalProgress();
-    void SendAccelCalVehiclePos(uint32_t position);
+    // 仅 A35 实现的 QGC 传感器校准 (不修改 M33；通过 SHM 分区3/4读数据、分区9写参数)
+    void RequestSensorCalibration(uint8_t type);
+    void RequestSensorCalibrationCancel();
+    void ServiceSensorCalibration();
+    void StartSensorCalibration(uint8_t type);
+    void TickSensorCalibration();
+    void FinishSensorCalibration(bool success, bool cancelled, const char* reason = nullptr);
+    void PublishSensorCalibrationText(const char* text);
+    void InitSensorCalibrationDefaults();
+    bool LoadSensorCalibration();
+    bool SaveSensorCalibration();
+    void WriteSensorCalibrationToShm();
+    void DrainGlobalFaultQueue();   // 消费分区13 全局故障队列 → 查表映射 STATUSTEXT（健康上报）
 
     // 阶段四：水平校准 (板级水平，PREFLIGHT_CALIBRATION param5=2)
     void StartLevelCalSequence();
@@ -324,26 +321,40 @@ private:
     // ---- 预构建的状态文本 (避免遥测循环内触发 std::string 堆分配) ----
     mavsdk::TelemetryServer::StatusText m_readyStatusText;
 
-    // ---- 阶段 1.5：标定 UI 模拟 (陀螺仪标定状态机，零动态内存) ----
-    mavsdk::TelemetryServer::StatusText m_calGyroStartText;
-    mavsdk::TelemetryServer::StatusText m_calGyroDoneText;
-    std::atomic<uint64_t> m_calGyroDoneAtUs{0};   // 非零 = 已调度，到点补发 "done"
-    std::atomic<bool>     m_calGyroRunning{false};
+    // ---- 仅 A35 的 QGC 传感器校准状态（只由遥测线程推进，QGC 回调只投递请求） ----
+    std::atomic<uint8_t>  m_sensorCalRequest{0};       // 1=gyro, 2=accel, 3=mag
+    std::atomic<bool>     m_sensorCalCancelRequest{false};
+    bool                  m_sensorCalActive{false};
+    uint8_t               m_sensorCalType{0};
+    uint8_t               m_sensorCalPhase{0};
+    uint8_t               m_sensorCalFaceMask{0};
+    uint8_t               m_sensorCalFace{0xFF};
+    uint8_t               m_sensorCalFaceCount{0};
+    uint8_t               m_sensorCalRestCount{0};
+    uint16_t              m_sensorCalSampleCount{0};
+    uint8_t               m_sensorCalSlot{0};
+    uint32_t              m_sensorCalTickCount{0};
+    uint64_t              m_sensorCalLastTickUs{0};
+    float                 m_sensorCalRestAccSum[3]{};
+    float                 m_sensorCalSampleAccSum[3]{};
+    float                 m_sensorCalSampleMagSum[3]{};
+    float                 m_sensorCalGyroSum[3]{};
+    float                 m_sensorCalFaceAcc[6][3]{};
+    float                 m_sensorCalFaceMag[6][3]{};
+    float                 m_sensorCalFaceNormal[3]{};
+    float                 m_sensorCalTurnDeg{0.0f};
+    float                 m_sensorCalMagSamples[96][3]{}; // 6 面 × 16 槽，用于椭球拟合
+    uint16_t              m_sensorCalMagSampleCount{0};
+    TSHMSensorCalibParam  m_sensorCalib{};
 
-    // ---- 阶段四：罗盘校准状态 (MAG_CAL，零动态内存) ----
-    std::atomic<bool>     m_magCalRunning{false};
-    std::atomic<uint64_t> m_magCalStartUs{0};
-
-    // ---- 阶段四：加速度计/水平校准状态 (零动态内存) ----
-    std::atomic<bool>     m_accelCalRunning{false};
-    std::atomic<uint8_t>  m_accelCalPos{0};
-    std::atomic<uint64_t> m_accelCalNextUs{0};
+    // ---- 阶段四：水平校准状态 (零动态内存，保留原模拟流程) ----
     std::atomic<bool>     m_levelCalRunning{false};
     std::atomic<uint64_t> m_levelCalDoneAtUs{0};
 
     // ---- 阶段 1.5：版本伪装周期广播 (压倒内置应答器的 0.0.0，规避响应时序竞争) ----
     std::atomic<uint64_t> m_nextVersionBroadcastUs{0};   // 下一广播 AUTOPILOT_VERSION 时刻
     std::atomic<uint64_t> m_nextSysStatusBroadcastUs{0}; // 下一广播 SYS_STATUS 时刻
+    std::atomic<uint64_t> m_nextStatusResendUs{0};       // 下一周期重发「状态类」STATUSTEXT 时刻（配置来源/RC-SE）
 };
 
 #endif // AFC7_SYSTEM_MANAGER_HPP

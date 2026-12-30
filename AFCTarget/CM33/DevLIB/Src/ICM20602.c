@@ -132,158 +132,6 @@ static void ICM20602_WriteReg(uint8_t reg, uint8_t val)
     ICM20602_CS(false);
 }
 
-// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
-// {
-// #ifdef ICM20602_TEST_TIME_STUB
-//     PERF_START();
-// #endif
-//     (void)len;
-//     SPI_HandleTypeDef *hspi = s_bus.hspi;
-//     uint8_t tx_addr = reg | ICM20602_SPI_READ;
-
-//     /* 拉低片选，开始通信 */
-//     ICM20602_CS(true);
-    
-//     /* 1. 启动传输：1字节地址 + 14字节数据 = 15字节 */
-//     MODIFY_REG(hspi->Instance->CR2, SPI_CR2_TSIZE, 15);
-//     __HAL_SPI_ENABLE(hspi);
-//     SET_BIT(hspi->Instance->CR1, SPI_CR1_CSTART);
-
-//     /* 2. 压入 TX FIFO */
-//     *((__IO uint8_t *)&hspi->Instance->TXDR) = tx_addr; 
-//     for(int i = 0; i < 14; i++) {
-//         *((__IO uint8_t *)&hspi->Instance->TXDR) = 0x00; 
-//     }
-
-//     /* 3. 等待硬件发送完毕 */
-//     while (__HAL_SPI_GET_FLAG(hspi, SPI_FLAG_EOT) == 0U) {
-//     }
-
-//     /* 4. 必须在 Disable 之前把数据从 RX FIFO 捞出来 */
-//     volatile uint8_t dummy = *((__IO uint8_t *)&hspi->Instance->RXDR); 
-//     (void)dummy; // 丢弃第 1 字节回读的废数据
-    
-//     for(int i = 0; i < 14; i++) {
-//         pData[i] = *((__IO uint8_t *)&hspi->Instance->RXDR); 
-//     }
-
-//     /* 5. 安全收尾 */
-//     __HAL_SPI_CLEAR_EOTFLAG(hspi);
-//     __HAL_SPI_CLEAR_TXTFFLAG(hspi);
-//     __HAL_SPI_DISABLE(hspi);
-
-//     /* 拉高片选，结束通信 */
-//     ICM20602_CS(false);
-// #ifdef ICM20602_TEST_TIME_STUB
-//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
-// #endif
-//     return true;
-// }
-
-/* ===== 回归测试：恢复 V2.04.261002 的 HAL_SPI_TransmitReceive 版 BurstRead =====
- * 一次性 15 字节全双工收发（1 地址 + 14 数据），无 FIFO 分批。
- * 注意：此版返回 void，调用点已同步去掉 if(!...) 失败检查。 */
-// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
-// {
-//     uint8_t tx[ICM20602_BURST_LEN + 1U] = {0U};
-//     uint8_t rx[ICM20602_BURST_LEN + 1U] = {0U};
-//     tx[0] = (uint8_t)(reg | ICM20602_SPI_READ);
-
-//     ICM20602_CS(true);
-//     HAL_SPI_TransmitReceive(s_bus.hspi, tx, rx, (uint16_t)(len + 1U), ICM20602_SPI_TIMEOUT_MS);
-//     ICM20602_CS(false);
-
-//     (void)memcpy(pData, &rx[1], len);
-
-//     return true;
-// }
-
-// Claude code代码
-// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
-// {
-// #ifdef ICM20602_TEST_TIME_STUB
-//     PERF_START();
-// #endif
-//     (void)len;
-//     SPI_TypeDef *spi = s_bus.hspi->Instance;
-//     uint8_t tx_addr = reg | ICM20602_SPI_READ;
-//     uint32_t startCyc = DWT->CYCCNT;
-//     const uint32_t timeoutCyc = 60000U; /* 150us 充裕保护，防 A35 DDR 总线竞争误触发 */
-
-//     /* 寄存器级局部数组暂存，避免 SPI 传输敏感期穿插慢速 DDR */
-//     uint8_t rx_local[14];
-
-//     ICM20602_CS(true);
-
-//     /* 1. 启动 15 字节传输 */
-//     MODIFY_REG(spi->CR2, SPI_CR2_TSIZE, 15U);
-//     SET_BIT(spi->CR1, SPI_CR1_SPE);
-//     SET_BIT(spi->CR1, SPI_CR1_CSTART);
-
-//     /* 2. 边收边发（SPI4 FIFO 仅 8 字节）：
-//      *    - 盲推 15 字节会溢出（后 7 字节丢失 → 陀螺全零）；
-//      *    - 「读 8 再补 7」会让 TX 在读取期欠载（产生 dummy 打乱 RX）；
-//      *    故必须「读 1 收、补 1 发」交织，TX 永不满、永不欠载。
-//      *    初始压满 8 字节（1 地址 + 7 时钟，= FIFO 深度）。 */
-//     uint8_t txCount = 0U;
-//     uint8_t rxCount = 0U;
-
-//     *((__IO uint8_t *)&spi->TXDR) = tx_addr;
-//     txCount++;
-//     for (int i = 0; i < 7; i++) {
-//         *((__IO uint8_t *)&spi->TXDR) = 0x00U;
-//         txCount++;
-//     }
-
-//     while (rxCount < ICM20602_BURST_TOTAL_LEN) {
-//         const uint32_t sr = spi->SR;   /* 读一次 SR，RXP/TXP/OVR 同源判定，省重复 DDR 读 */
-
-//         /* 读 1 字节（丢弃首字节 dummy，存下 14 个有效字节） */
-//         if ((sr & SPI_SR_RXP) != 0U) {
-//             uint8_t b = *((__IO uint8_t *)&spi->RXDR);
-//             if (rxCount > 0U) {
-//                 rx_local[rxCount - 1U] = b;
-//             }
-//             rxCount++;
-//         }
-
-//         /* 补 1 字节 TX（防止欠载产生 dummy） */
-//         if ((sr & SPI_SR_TXP) != 0U && txCount < ICM20602_BURST_TOTAL_LEN) {
-//             *((__IO uint8_t *)&spi->TXDR) = 0x00U;
-//             txCount++;
-//         }
-
-//         if ((sr & SPI_SR_OVR) != 0U) goto abort;   /* RX FIFO 溢出即失败 */
-//         if ((DWT->CYCCNT - startCyc) > timeoutCyc) goto abort;
-//     }
-
-//     /* 3. 等待 EOT 硬件收尾 */
-//     while ((spi->SR & SPI_SR_EOT) == 0U) {
-//         if ((DWT->CYCCNT - startCyc) > timeoutCyc) goto abort;
-//     }
-
-//     SET_BIT(spi->IFCR, SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC);
-//     CLEAR_BIT(spi->CR1, SPI_CR1_SPE);
-//     ICM20602_CS(false);
-
-//     /* 4. SPI 通信彻底结束后，一次性块拷贝到外部 pData */
-//     memcpy(pData, rx_local, 14U);
-
-// #ifdef ICM20602_TEST_TIME_STUB
-//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
-// #endif
-//     return true;
-
-// abort:
-//     SET_BIT(spi->IFCR, SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC);
-//     CLEAR_BIT(spi->CR1, SPI_CR1_SPE);
-//     ICM20602_CS(false);
-// #ifdef ICM20602_TEST_TIME_STUB
-//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
-// #endif
-//     return false;
-// }
-
 static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
 {
 #ifdef ICM20602_TEST_TIME_STUB
@@ -726,5 +574,157 @@ const TImuData *ICM20602_GetLastData(void)
 
     return &s_lastImu;
 }
+
+// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
+// {
+// #ifdef ICM20602_TEST_TIME_STUB
+//     PERF_START();
+// #endif
+//     (void)len;
+//     SPI_HandleTypeDef *hspi = s_bus.hspi;
+//     uint8_t tx_addr = reg | ICM20602_SPI_READ;
+
+//     /* 拉低片选，开始通信 */
+//     ICM20602_CS(true);
+    
+//     /* 1. 启动传输：1字节地址 + 14字节数据 = 15字节 */
+//     MODIFY_REG(hspi->Instance->CR2, SPI_CR2_TSIZE, 15);
+//     __HAL_SPI_ENABLE(hspi);
+//     SET_BIT(hspi->Instance->CR1, SPI_CR1_CSTART);
+
+//     /* 2. 压入 TX FIFO */
+//     *((__IO uint8_t *)&hspi->Instance->TXDR) = tx_addr; 
+//     for(int i = 0; i < 14; i++) {
+//         *((__IO uint8_t *)&hspi->Instance->TXDR) = 0x00; 
+//     }
+
+//     /* 3. 等待硬件发送完毕 */
+//     while (__HAL_SPI_GET_FLAG(hspi, SPI_FLAG_EOT) == 0U) {
+//     }
+
+//     /* 4. 必须在 Disable 之前把数据从 RX FIFO 捞出来 */
+//     volatile uint8_t dummy = *((__IO uint8_t *)&hspi->Instance->RXDR); 
+//     (void)dummy; // 丢弃第 1 字节回读的废数据
+    
+//     for(int i = 0; i < 14; i++) {
+//         pData[i] = *((__IO uint8_t *)&hspi->Instance->RXDR); 
+//     }
+
+//     /* 5. 安全收尾 */
+//     __HAL_SPI_CLEAR_EOTFLAG(hspi);
+//     __HAL_SPI_CLEAR_TXTFFLAG(hspi);
+//     __HAL_SPI_DISABLE(hspi);
+
+//     /* 拉高片选，结束通信 */
+//     ICM20602_CS(false);
+// #ifdef ICM20602_TEST_TIME_STUB
+//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
+// #endif
+//     return true;
+// }
+
+/* ===== 回归测试：恢复 V2.04.261002 的 HAL_SPI_TransmitReceive 版 BurstRead =====
+ * 一次性 15 字节全双工收发（1 地址 + 14 数据），无 FIFO 分批。
+ * 注意：此版返回 void，调用点已同步去掉 if(!...) 失败检查。 */
+// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
+// {
+//     uint8_t tx[ICM20602_BURST_LEN + 1U] = {0U};
+//     uint8_t rx[ICM20602_BURST_LEN + 1U] = {0U};
+//     tx[0] = (uint8_t)(reg | ICM20602_SPI_READ);
+
+//     ICM20602_CS(true);
+//     HAL_SPI_TransmitReceive(s_bus.hspi, tx, rx, (uint16_t)(len + 1U), ICM20602_SPI_TIMEOUT_MS);
+//     ICM20602_CS(false);
+
+//     (void)memcpy(pData, &rx[1], len);
+
+//     return true;
+// }
+
+// Claude code代码
+// static bool ICM20602_BurstRead(uint8_t reg, uint8_t *pData, uint16_t len)
+// {
+// #ifdef ICM20602_TEST_TIME_STUB
+//     PERF_START();
+// #endif
+//     (void)len;
+//     SPI_TypeDef *spi = s_bus.hspi->Instance;
+//     uint8_t tx_addr = reg | ICM20602_SPI_READ;
+//     uint32_t startCyc = DWT->CYCCNT;
+//     const uint32_t timeoutCyc = 60000U; /* 150us 充裕保护，防 A35 DDR 总线竞争误触发 */
+
+//     /* 寄存器级局部数组暂存，避免 SPI 传输敏感期穿插慢速 DDR */
+//     uint8_t rx_local[14];
+
+//     ICM20602_CS(true);
+
+//     /* 1. 启动 15 字节传输 */
+//     MODIFY_REG(spi->CR2, SPI_CR2_TSIZE, 15U);
+//     SET_BIT(spi->CR1, SPI_CR1_SPE);
+//     SET_BIT(spi->CR1, SPI_CR1_CSTART);
+
+//     /* 2. 边收边发（SPI4 FIFO 仅 8 字节）：
+//      *    - 盲推 15 字节会溢出（后 7 字节丢失 → 陀螺全零）；
+//      *    - 「读 8 再补 7」会让 TX 在读取期欠载（产生 dummy 打乱 RX）；
+//      *    故必须「读 1 收、补 1 发」交织，TX 永不满、永不欠载。
+//      *    初始压满 8 字节（1 地址 + 7 时钟，= FIFO 深度）。 */
+//     uint8_t txCount = 0U;
+//     uint8_t rxCount = 0U;
+
+//     *((__IO uint8_t *)&spi->TXDR) = tx_addr;
+//     txCount++;
+//     for (int i = 0; i < 7; i++) {
+//         *((__IO uint8_t *)&spi->TXDR) = 0x00U;
+//         txCount++;
+//     }
+
+//     while (rxCount < ICM20602_BURST_TOTAL_LEN) {
+//         const uint32_t sr = spi->SR;   /* 读一次 SR，RXP/TXP/OVR 同源判定，省重复 DDR 读 */
+
+//         /* 读 1 字节（丢弃首字节 dummy，存下 14 个有效字节） */
+//         if ((sr & SPI_SR_RXP) != 0U) {
+//             uint8_t b = *((__IO uint8_t *)&spi->RXDR);
+//             if (rxCount > 0U) {
+//                 rx_local[rxCount - 1U] = b;
+//             }
+//             rxCount++;
+//         }
+
+//         /* 补 1 字节 TX（防止欠载产生 dummy） */
+//         if ((sr & SPI_SR_TXP) != 0U && txCount < ICM20602_BURST_TOTAL_LEN) {
+//             *((__IO uint8_t *)&spi->TXDR) = 0x00U;
+//             txCount++;
+//         }
+
+//         if ((sr & SPI_SR_OVR) != 0U) goto abort;   /* RX FIFO 溢出即失败 */
+//         if ((DWT->CYCCNT - startCyc) > timeoutCyc) goto abort;
+//     }
+
+//     /* 3. 等待 EOT 硬件收尾 */
+//     while ((spi->SR & SPI_SR_EOT) == 0U) {
+//         if ((DWT->CYCCNT - startCyc) > timeoutCyc) goto abort;
+//     }
+
+//     SET_BIT(spi->IFCR, SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC);
+//     CLEAR_BIT(spi->CR1, SPI_CR1_SPE);
+//     ICM20602_CS(false);
+
+//     /* 4. SPI 通信彻底结束后，一次性块拷贝到外部 pData */
+//     memcpy(pData, rx_local, 14U);
+
+// #ifdef ICM20602_TEST_TIME_STUB
+//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
+// #endif
+//     return true;
+
+// abort:
+//     SET_BIT(spi->IFCR, SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_OVRC);
+//     CLEAR_BIT(spi->CR1, SPI_CR1_SPE);
+//     ICM20602_CS(false);
+// #ifdef ICM20602_TEST_TIME_STUB
+//     PERF_END(PERF_IDX_ICM20602_BURSTREAD);
+// #endif
+//     return false;
+// }
 
 /************************ (C) COPYRIGHT ACG Tech Co. *****END OF FILE****/

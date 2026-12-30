@@ -21,6 +21,7 @@
 #include "AFCTestPerfObs.h"      // DWT CYCCNT 周期埋点 (仅 ARBITRATE_ETC_TEST_TIME_STUB 开启时生效)
 #include "AFCGlobalVar.h"
 #include "AFCGpsCom.h"      // g_bUsedOfGps (GPS 驱动可用标志，供 ReadAndPush 门控)
+#include "AFCRcCom.h"       // g_bRcFailsafe (统一失控标志，供 SBusRC_ReadAndPush 上行)
 
 extern uint64_t GetM33StampTimeUs(void);   // 定义于 AFCTask.c (DWT 硬时标)
 
@@ -162,6 +163,10 @@ void SBusRC_ReadAndPush(uint32_t u32CurrentTick, uint64_t u64QueryUs)
     __enable_irq();
 
     rc.u64TimeSampleUs = u64QueryUs;
+    /* 统一失控标志：SHM 的 u8FailsafeStatus = g_bRcFailsafe（帧内 flags | 帧超时）。
+     * CRSF 0x16 无 flags 字节，其失控由 AFC7_FaultCheckFreshness 的帧超时置 g_bRcFailsafe，
+     * 此处据此覆盖，确保 A35/QGC 读到的失控标志覆盖 SBUS/CRSF/FPort 三种协议。 */
+    rc.u8FailsafeStatus = g_bRcFailsafe ? 1U : 0U;
     SensorPushFrame(SENSOR_RC_SBUS, &rc, u64QueryUs);   /* 上行原始 us（QGC 标校页采集原始 min/trim/max） */
 }
 

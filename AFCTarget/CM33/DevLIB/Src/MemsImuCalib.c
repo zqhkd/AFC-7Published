@@ -203,13 +203,14 @@ void MemsImuCalibSetCalib(EMemsImuId id, const TImuCalib *pCalib)
     }
     memcpy(s_ctx[id].accScale, pCalib->fAccScale, sizeof(s_ctx[id].accScale));
     memcpy(s_ctx[id].gyroScale, pCalib->fGyroScale, sizeof(s_ctx[id].gyroScale));
+    memcpy(s_ctx[id].gyroStaticBias, pCalib->fGyroBias, sizeof(s_ctx[id].gyroStaticBias));
     s_ctx[id].bAccScaleIdentity  = MemsIsIdentityScale3x3(s_ctx[id].accScale);
     s_ctx[id].bGyroScaleIdentity = MemsIsIdentityScale3x3(s_ctx[id].gyroScale);
     if (pCalib->fGyroVarTol > 0.0f) {
         s_ctx[id].varTol = pCalib->fGyroVarTol;   /* 0 视为未配置，沿用缺省 */
     }
 
-    /* fGyroBias 为 A35 静态零偏第一轨，本阶段陀螺走动态零偏 (第二轨)，暂不应用，预留 */
+    /* fGyroBias 作为静态零偏第一轨：ARMED 前（起飞前窗口）生效；ARMED 后切换动态零偏 */
 }
 
 EMemsCalibPhase MemsImuCalibGetPhase(void)
@@ -364,16 +365,18 @@ void MemsImuCalibCompensate(EMemsImuId id, const TImuData *pRaw, TImuData *pOut)
         MemsGyroDynamicBiasUpdate(&pCtx->gyroCalib, gyro);
     }
 
-    /* 陀螺补偿：scale 走 SHM 静态 3×3 矩阵（缺省单位阵）；仅解锁完成后扣动态零偏 */
+    /* 陀螺补偿：scale 走 SHM 静态 3×3 矩阵（缺省单位阵）。
+     * 零偏选择：ARMED 用动态锁存零偏（第二轨）；STANDBY/ARMING（起飞前窗口）用
+     * SHM 静态零偏 gyroStaticBias（A35 标定第一轨）。 */
 #ifdef AFC7_GYRO_SCALE_MATRIX
     MemsCompensate3Axis(gyro,
-                        (phase == PHASE_ARMED) ? pCtx->gyroBias : NULL,
+                        (phase == PHASE_ARMED) ? pCtx->gyroBias : pCtx->gyroStaticBias,
                         (pCtx->bGyroScaleIdentity) ? NULL : pCtx->gyroScale,
                         corrGyro);
 #endif
     /* 陀螺仅减零偏（betaflight/pixhawk 同源），不校 3×3 交叉耦合，省矩阵乘加开销 */
     MemsCompensate3Axis(gyro,
-                        (phase == PHASE_ARMED) ? pCtx->gyroBias : NULL,
+                        (phase == PHASE_ARMED) ? pCtx->gyroBias : pCtx->gyroStaticBias,
                         NULL,
                         corrGyro);
 

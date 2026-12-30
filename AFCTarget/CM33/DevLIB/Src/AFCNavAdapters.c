@@ -12,6 +12,8 @@
 #include "DPS310.h"
 #include "IST8310.h"
 #include "AFCGpsCom.h"      /* g_bUsedOfGps / g_sGpsInf */
+#include "MemsMagCalib.h"   /* 磁标定补偿（进导航前 μT 域） */
+#include "AFC7FaultCheck.h" /* AFC7_FaultCheckMag/Baro/Gps —— 硬故障检测 */
 #include <string.h>
 
 extern uint64_t GetM33StampTimeUs(void);   /* 定义于 AFCTask.c (DWT 硬时标) */
@@ -24,6 +26,9 @@ void AFCNavAdapterPushBaro(void)
 
     const TBaroData *pBaro = DPS310_GetLastData();
     if (pBaro == NULL) return;
+
+    /* 硬故障检测：气压计压力/温度越界（边沿触发上报） */
+    AFC7_FaultCheckBaro(pBaro);
 
     TNavMeasPacket meas;
     memset(&meas, 0, sizeof(meas));
@@ -50,9 +55,18 @@ void AFCNavAdapterPushMag(void)
     meas.u64TimestampReceiveUs = pMag->u64TimeSampleUs;
     meas.u8Type = MEAS_MAG_BODY;
     meas.u8Dim  = 3U;
-    meas.fVal[0] = pMag->fMag.x * UT_TO_GAUSS;   /* uT → Gauss */
-    meas.fVal[1] = pMag->fMag.y * UT_TO_GAUSS;
-    meas.fVal[2] = pMag->fMag.z * UT_TO_GAUSS;
+
+    /* 磁标定补偿：机体系 μT 域内 out = M·(raw-bias)，再 μT→Gauss。
+     * SHM 分区3 磁数据保持原始，补偿只加在「进导航」这一环。 */
+    float magRaw[3] = { pMag->fMag.x, pMag->fMag.y, pMag->fMag.z };
+    float magCal[3];
+    MemsMagCalibApply(magRaw, magCal);
+    meas.fVal[0] = magCal[0] * UT_TO_GAUSS;   /* uT → Gauss */
+    meas.fVal[1] = magCal[1] * UT_TO_GAUSS;
+    meas.fVal[2] = magCal[2] * UT_TO_GAUSS;
+
+    /* 硬故障检测：磁力计总场/水平分量越界（标定后 Gauss，边沿触发上报） */
+    AFC7_FaultCheckMag(&meas.fVal[0]);
     meas.fStdDev[0] = 0.03f;   /* 磁场噪声 σ ≈ 0.03 Gauss（初值待标定） */
     meas.fStdDev[1] = 0.03f;
     meas.fStdDev[2] = 0.03f;

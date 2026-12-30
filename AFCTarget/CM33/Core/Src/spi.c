@@ -94,10 +94,10 @@ void MX_SPI4_Init(void)
   hspi4.Init.Mode = SPI_MODE_MASTER;
   hspi4.Init.Direction = SPI_DIRECTION_2LINES;
   hspi4.Init.DataSize = SPI_DATASIZE_8BIT;
-  hspi4.Init.CLKPolarity = SPI_POLARITY_LOW;
-  hspi4.Init.CLKPhase = SPI_PHASE_2EDGE;
+  hspi4.Init.CLKPolarity = SPI_POLARITY_LOW;   // CPOL=0
+  hspi4.Init.CLKPhase = SPI_PHASE_1EDGE;       // CPHA=0 → SPI Mode 0（DPS310 与 ICM20602 均取 Mode 0，见 AFC7BoardConfig.h）
   hspi4.Init.NSS = SPI_NSS_SOFT;
-  // ✅ 关键修改：原来是 8。现在改为：Flexgen17 = PLL5(532MHz)/8 = 66.5MHz 内核，/32 -> 2.08MHz SCK (理想的 ICM20602 速度)
+  // ✅ 关键修改：原来是 8。现在改为：Flexgen17 = PLL5(532MHz)/8 = 66.5MHz 内核，/32 -> 2.08MHz SCK（DPS310/ICM20602 共用，均在其 ~10MHz SPI 上限内）
   hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;
   hspi4.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi4.Init.TIMode = SPI_TIMODE_DISABLE;

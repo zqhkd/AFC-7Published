@@ -42,6 +42,7 @@
  *     （RateCtrlObsRecord 会读它，避免子开关互相耦合）。
  * ========================================================================= */
 #define AFC7_OBS_IMU_ARB        /* IMU 读取/双余度仲裁/滤波 NaN 计数 (LOOP_CNT/42688/20602/ARB_*/FILTER_NAN) */
+#define AFC7_OBS_BARO           /* 气压计 DPS310 读取计数 (READ_OK/READ_FAIL/STALL) */
 #define AFC7_OBS_RATE_LOOP      /* 角速率回路：PID 三项 + 三通道指令/反馈 + axisOutNorm + 运行/门控计数 */
 #define AFC7_OBS_MIXER          /* 混控回路：motorOutNorm[0..11] */
 #define AFC7_OBS_ATT_LOOP       /* 姿态角回路：姿态反馈(roll/pitch/yaw) + 目标姿态 */
@@ -65,6 +66,9 @@ typedef enum {
     OBS_IDX_IMU_FAULT_MASK,     /* 惯组故障掩码        : 应恒为 0 */
     OBS_IDX_42688_STALL_CNT,    /* 42688 原始数据停滞  : 相邻帧 SPI 字节全同，应≈0 */
     OBS_IDX_20602_STALL_CNT,    /* 20602 原始数据停滞  : 应≈0 */
+    OBS_IDX_DPS310_READ_OK,     /* DPS310 读成功计数  : 20Hz 时约 20/s 递增 */
+    OBS_IDX_DPS310_READ_FAIL,   /* DPS310 读失败计数  : 应恒为 0 */
+    OBS_IDX_DPS310_STALL_CNT,   /* DPS310 原始数据停滞: 相邻帧 6 字节全同，应≈0 */
     OBS_IDX_ARB_GYRO_DIV,       /* 仲裁双路陀螺分歧平方距离 (rad/s)²（IEEE-754 float 位模式） */
     OBS_IDX_ARB_ACC_DIV,        /* 仲裁双路加计分歧平方距离 (m/s²)²（IEEE-754 float 位模式） */
     OBS_IDX_ARB_SELECTED_SRC,   /* 仲裁锁定源 0/1/2（0=融合 1=主42688 2=备20602） */
@@ -159,7 +163,6 @@ extern volatile uint32_t g_rcErrPe;        /* 校验错误 PE 累计 */
 extern volatile uint32_t g_rcErrFe;        /* 帧错误 FE 累计 */
 extern volatile uint32_t g_rcErrOre;       /* 溢出 ORE 累计 */
 extern volatile uint32_t g_rcByteCnt;      /* DMA 累计接收字节数 */
-extern volatile uint16_t g_rcFrameCnt;     /* 有效帧累计 */
 extern volatile uint8_t  g_RcDbgRaw[64];   /* 最近一帧原始字节 */
 extern volatile uint16_t g_RcDbgRawLen;    /* 最近一帧字节数 */
 #endif

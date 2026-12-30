@@ -1,19 +1,22 @@
 [Unit]
 Description=AFC-7 Cortex-M33 Coprocessor Auto-Boot Service
-After=syslog.target network.target
-# 固件须已由 tasks.json 任务 "0.4" scp 至 /lib/firmware/AFCTarget.elf；
-# 若未部署则跳过启动，避免 remoteproc 报找不到固件。
+After=syslog.target network.target AFC7Boot.service
+# 固件须已部署至 /lib/firmware/AFCTarget.elf；否则跳过，避免 remoteproc 报找不到固件。
 ConditionPathExists=/lib/firmware/AFCTarget.elf
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
+# 等待 A35 就绪标志（A35 Init() 末尾写 /tmp/afc7-a35-ready，已写完 SHM 分区1/9），
+# 消除「M33 先读 SHM 残留值」的启动时序竞态；A35 未运行（如 M33 团队独立调试）时
+# 超时后仍继续启动，避免卡死。此时应用 AFC7Boot.sh m33-start 直接起 M33。
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -f /tmp/afc7-a35-ready ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done'
 # 启动前先尝试停止（容错防御）
 ExecStartPre=-/bin/sh -c 'echo stop > /sys/class/remoteproc/remoteproc0/state 2>/dev/null'
 # 加载固件名称（必须与 /lib/firmware 下的实际 ELF 名一致，即 AFCTarget.elf）
 ExecStartPre=/bin/sh -c 'echo AFCTarget.elf > /sys/class/remoteproc/remoteproc0/firmware'
 # 启动 M33
 ExecStart=/bin/sh -c 'echo start > /sys/class/remoteproc/remoteproc0/state'
-RemainAfterExit=yes
 
 # 停止服务的行为
 ExecStop=/bin/sh -c 'echo stop > /sys/class/remoteproc/remoteproc0/state'

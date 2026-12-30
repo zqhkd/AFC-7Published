@@ -50,6 +50,7 @@ typedef struct {
  * 外部全局变量
  * ========================================================================= */
 extern bool g_bUsedOfMTF02;   /* MTF02 驱动可用标志 (initMTF02 后置 true) */
+extern volatile uint32_t g_mtf02FrameCnt;  /* 本 boot 有效帧累计（硬故障"无帧"检测用） */
 
 /* 诊断观察变量声明已统一归集到 AFCTestCorrObs.h（AFC7_OBS_SCEN_MTF02 门控） */
 

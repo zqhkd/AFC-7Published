@@ -1,0 +1,22 @@
+[Unit]
+Description=AFC-7 A35 AFCLinuxApp Service (auto-restart)
+After=network.target
+Before=AFC7M33Boot.service
+ConditionPathExists=/home/root/AFCLinuxApp
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/root
+ExecStartPre=/bin/sleep 2
+ExecStart=/home/root/AFCLinuxApp
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=AFCLinuxApp
+
+[Install]
+WantedBy=multi-user.target

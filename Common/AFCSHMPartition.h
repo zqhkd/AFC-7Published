@@ -2,7 +2,7 @@
 #define __AFC_SHM_PARTITION_H__
 
 #include "AFCSHMTypes.h"
-#include "AFCShmCommon.h"        /* ModuleId_t / FaultCode_t / AFCShmGlobalFaultReport_t / shmWriteGlobalFault */
+#include "AFCShmCommon.h"        /* AFCShmGlobalFaultReport_t / shmWriteGlobalFault / AFC_FAULT_*（32-bit 故障码） */
 #include "AFCControlParamDesc.h" /* TAfcCtrlParamDesc / TSvmCtrlParamDesc / TSvmCtrlParamMeta（控制参数自描述契约） */
 
 // =========================================================================
@@ -34,8 +34,8 @@ typedef struct __attribute__((packed)) {
 // 分区 2：M33 状态区 (M33写 / A35读)
 typedef struct __attribute__((packed)) {
     TEnvelopeHeader  header;        // 16 Byte
-    TM33StatusStru   m33Status;     // 88 Byte
-    // 16 + 88 = 104B，已天然 8 字节对齐
+    TM33StatusStru   m33Status;     // 104 Byte
+    // 16 + 104 = 120B，已天然 8 字节对齐
 } TSHMM33StatusPartition;
 
 // 分区 3：传感器采集与仿真注入区 —— 忠实的“硬件照妖镜”
@@ -213,7 +213,7 @@ typedef struct __attribute__((packed)) {
 
 // ① 帧头与内层载荷精确尺寸 (防止 packed 丢失 / 字段增删导致的隐式漂移)
 AFC_STATIC_ASSERT(sizeof(TEnvelopeHeader)    == 16, "TEnvelopeHeader must be 16B");
-AFC_STATIC_ASSERT(sizeof(TM33StatusStru)     == 88, "TM33StatusStru must be 88B");
+AFC_STATIC_ASSERT(sizeof(TM33StatusStru)     == 104, "TM33StatusStru must be 104B");
 AFC_STATIC_ASSERT(sizeof(TImuData)           == 36, "TImuData must be 36B");
 AFC_STATIC_ASSERT(sizeof(TRawImuData)        == 24, "TRawImuData must be 24B");
 AFC_STATIC_ASSERT(sizeof(TBaroData)          == 20, "TBaroData must be 20B");

@@ -12,8 +12,7 @@
 
 extern uint64_t GetM33StampTimeUs(void);   /* 定义于 AFCTask.c（DWT 硬时标） */
 
-void shmWriteGlobalFault(uint8_t u8ModuleId, uint8_t u8InstanceNo,
-                         uint8_t u8FaultCode, const char *szMsg)
+void shmWriteGlobalFault(uint32_t u32FaultCode, const char *szMsg)
 {
     if (gp_AFC7ShmMap == NULL) {
         return;   /* SHM 未映射，静默丢弃（不阻塞、不延时） */
@@ -29,9 +28,7 @@ void shmWriteGlobalFault(uint8_t u8ModuleId, uint8_t u8InstanceNo,
     uint8_t wr = gp_AFC7ShmMap->globalFaultPart.u8FaultQueueWrIdx;
 
     volatile AFCShmGlobalFaultReport_t *slot = &queue[wr];
-    slot->u8ModuleId   = u8ModuleId;
-    slot->u8InstanceNo = u8InstanceNo;
-    slot->u8FaultCode  = u8FaultCode;
+    slot->u32FaultCode = u32FaultCode;
     slot->u32FaultTick = (uint32_t)GetM33StampTimeUs();
 
     /* 拷贝文本，保证末尾 '\0'（最大 SHM_GLOBAL_FAULT_MSG_LEN-1 个有效字符） */

@@ -11,11 +11,11 @@
 #define ICM42688_MaxClockHz      20000000U     // 选择20MHz波特率（ICM42688最大波特率为24MHz）
 #define ICM42688_spiMode         0U
 
-// AFC-7飞控板中的MEMS备惯导ICM20602的硬件配置 (SPI4, CS1=PD13)
+// AFC-7飞控板中的MEMS备惯导ICM20602的硬件配置 (SPI4, CS2=PB0, 与DPS310共用SPI4)
 #define ICM20602_SPI_INSTANCE    hspi4
 #define ICM20602_CS_PORT         SPI4_CS2_GPIO_Port
 #define ICM20602_CS_PIN          SPI4_CS2_Pin
-#define ICM20602_MaxClockHz      8312500U   // 选择8.3125MHz波特率（ICM20602最大波特率为10MHz）
+#define ICM20602_MaxClockHz      2080000U   // SPI4 SCK=2.08MHz（66.5MHz/32，见 spi.c；ICM20602 上限 10MHz）
 #define ICM20602_spiMode         0U
 
 // AFC-7飞控板中的磁力计IST8310的硬件配置 (I2C2, 7位地址 0x0C)
@@ -28,9 +28,9 @@
 #define DPS310_SPI_INSTANCE      hspi4
 #define DPS310_CS_PORT           SPI4_CS1_GPIO_Port
 #define DPS310_CS_PIN            SPI4_CS1_Pin
-#define DPS310_MaxClockHz        8312500U   // 与ICM20602共用SPI4，同为8.3125MHz
+#define DPS310_MaxClockHz        2080000U   // SPI4 SCK=2.08MHz（与ICM20602共用SPI4，DPS310 上限 10MHz）
 #define DPS310_spiMode           0U         // DPS310支持mode0/mode3，取mode0与ICM20602一致，避免运行时切模式
-#define DPS310_SPI_TIMEOUT_MS    2U         // 阻塞超时上限（读数据期间关中断，须短超时）
+#define DPS310_SPI_TIMEOUT_MS    2U         // 阻塞超时上限（与 ICM20602 一致，短超时提升死锁容忍度）
 #define DPS310_SAMPLE_PERIOD_MS  50U        // 20Hz 采样（DPS310内部32Hz测量率，20Hz读数恒新鲜）
 
 /* ===================== 板级 PWM/电机 输出通道映射（硬件固定，QGC 不可改） =====================

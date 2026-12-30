@@ -24,6 +24,7 @@ extern bool     g_bUsedOfGps;           // GPS 驱动可用标志 (initGps 后�
 extern bool     g_bGpsUpdateFlg;        // GPS数据更新标志
 extern bool     g_bGpsPpsSignal;        // GPS PPS秒脉冲信号标志
 extern GpsInf   g_sGpsInf;              // GPS内部导航信息结构体
+extern volatile uint16_t g_gpsFrameCnt; // 本 boot 有效帧累计（逐帧更新，硬故障"无帧"检测用）
 extern void     GpsPpsSignal2ModelVar(void);   // PPS 秒脉冲用户钩子 (weak 可覆盖)
 
 /* =========================================================================
